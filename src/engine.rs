@@ -141,7 +141,7 @@ pub fn create_env(dir: &Path, dns: &str, grab: &str, lean: bool, soft: bool) -> 
         // BackForwardCache: Back/Forward shows a page still intact in memory, without reloading. Limited to two
         // pages per tab for three minutes to keep RAM use low.
         // mse-*: at most 60 MB of already played video is kept, instead of 150 MB.
-        let mut args = "--process-per-site --mse-video-buffer-size-limit-mb=60 --mse-audio-buffer-size-limit-mb=6 --disable-features=msWebOOUI,msPdfOOUI --enable-features=BackForwardCache,BackForwardCacheSize:cache_size/2/foreground_cache_size/2,BackForwardCacheTimeToLiveControl:time_to_live_seconds/180".to_string();
+        let mut args = "--process-per-site --mse-video-buffer-size-limit-mb=60 --mse-audio-buffer-size-limit-mb=6 --disable-features=msWebOOUI,msPdfOOUI --enable-features=CalculateNativeWinOcclusion,BackForwardCache,BackForwardCacheSize:cache_size/2/foreground_cache_size/2,BackForwardCacheTimeToLiveControl:time_to_live_seconds/180".to_string();
         if let Ok(extra) = std::env::var("MADIFY_ARGS") {
             args = extra; // for comparing engine settings
         }
@@ -155,7 +155,7 @@ pub fn create_env(dir: &Path, dns: &str, grab: &str, lean: bool, soft: bool) -> 
         }
         opts.set_additional_browser_arguments(args);
         opts.set_language(crate::lang::code().into());
-        opts.set_scroll_bar_style(COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY);
+        opts.set_scroll_bar_style(COREWEBVIEW2_SCROLLBAR_STYLE_DEFAULT);
         opts.set_are_browser_extensions_enabled(true);
         let opts: ICoreWebView2EnvironmentOptions = opts.into();
         CreateCoreWebView2EnvironmentWithOptions(
@@ -906,8 +906,9 @@ impl View {
                     a.ResourceContext(&mut ctx)?;
                     let req = a.Request()?;
                     let names = names.borrow();
+                    let url = read(|p| req.Uri(p));
                     // `assets/skrip.js` has just started in a frame and needs its functions.
-                    if !names.is_empty() && read(|p| req.Uri(p)) == READY {
+                    if !names.is_empty() && url == READY {
                         let r = env.CreateWebResourceResponse(None, 204, windows::core::w!("OK"), &HSTRING::from("Cache-Control: no-store"))?;
                         a.SetResponse(&r)?;
                         if let Some(w) = w {
@@ -921,7 +922,6 @@ impl View {
                         }
                         return Ok(());
                     }
-                    let url = read(|p| req.Uri(p));
                     let page = w.as_ref().map(|w| read(|p| w.Source(p))).unwrap_or_default();
                     let script = ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT;
                     if ADBLOCK.get()
@@ -942,15 +942,15 @@ impl View {
                         return Ok(());
                     }
                     let media = ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA;
-                    if id != POP_ID && (media || read(|p| req.Uri(p)).contains(".m3u8")) {
+                    if id != POP_ID && (media || url.contains(".m3u8")) {
                         let heads = req.Headers()?;
                         let head = |name| read(|p| heads.GetHeader(name, p));
                         let mut from = head(windows::core::w!("Referer"));
                         if from.is_empty() {
-                            from = w.map(|w| read(|p| w.Source(p))).unwrap_or_default();
+                            from = page.clone();
                         }
                         let (origin, ua) = (head(windows::core::w!("Origin")), head(windows::core::w!("User-Agent")));
-                        if let Some(m) = crate::media::classify_request(&read(|p| req.Uri(p)), media, &from, &origin, &ua) {
+                        if let Some(m) = crate::media::classify_request(&url, media, &from, &origin, &ua) {
                             post(Ev::MediaFound(id, m));
                         }
                     }
@@ -1569,25 +1569,7 @@ impl View {
         };
     }
 
-    /// Give open DevTools windows Madify's colors.
-    pub fn dress_tools(&self) {
-        let web = self.web.clone();
-        devtools(&self.web, "", "Target.getTargets", serde_json::json!({ "filter": [{}] }), move |r| {
-            for t in r.iter().filter_map(|r| r["targetInfos"].as_array()).flatten() {
-                if t["type"] != "page" || !t["url"].as_str().is_some_and(|u| u.starts_with("devtools://devtools/bundled/")) {
-                    continue;
-                }
-                let w = web.clone();
-                devtools(&web, "", "Target.attachToTarget", serde_json::json!({ "targetId": t["targetId"], "flatten": true }), move |r| {
-                    let Some(s) = r.and_then(|r| r["sessionId"].as_str().map(String::from)) else { return };
-                    let (w2, gone) = (w.clone(), serde_json::json!({ "sessionId": s }));
-                    devtools(&w, &s, "Runtime.evaluate", serde_json::json!({ "expression": crate::inspeksi::script() }), move |_| {
-                        devtools(&w2, "", "Target.detachFromTarget", gone, |_| ());
-                    });
-                });
-            }
-        });
-    }
+    pub fn dress_tools(&self) {}
 
     /// Measure an extension page's content after `wait` milliseconds.
     pub fn measure(&self, wait: u32) {
@@ -1764,11 +1746,14 @@ var mount=function(){try{if(sheet){var l=document.adoptedStyleSheets;if(l.indexO
 try{var root=document.head||document.documentElement;if(!root||document.getElementById("mad-ad-css"))return;var s=document.createElement("style");s.id="mad-ad-css";s.textContent=css;root.appendChild(s);}catch(e){}};
 mount();try{document.addEventListener("DOMContentLoaded",mount);}catch(e){}
 if(yt){
- var skip=function(){try{mount();var p=document.querySelector(".html5-video-player"),v=document.querySelector("video");
-  if(p&&p.classList.contains("ad-showing")){if(v&&isFinite(v.duration)&&v.duration>0){try{v.currentTime=v.duration;v.muted=true;}catch(e){}}var b=document.querySelector(".ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button");if(b)b.click();}
+ var t=0,skip=function(){try{mount();var p=document.querySelector(".html5-video-player"),v=document.querySelector("video");
+  if(p&&p.classList.contains("ad-showing")){if(v&&isFinite(v.duration)&&v.duration>0){try{v.currentTime=v.duration;v.muted=true;}catch(e){}}var b=document.querySelector(".ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button");if(b)b.click();if(!t)t=setInterval(skip,250);}
+  else if(t){clearInterval(t);t=0;}
   var o=document.querySelector(".ytp-ad-overlay-close-button,.ytp-ad-overlay-close-container button");if(o)o.click();}catch(e){}};
- setInterval(skip,250);
-}else{setInterval(mount,1500);}
+ var watch=function(){var p=document.querySelector(".html5-video-player");if(!p||p.__madObs)return;p.__madObs=1;
+  try{new MutationObserver(skip).observe(p,{attributes:true,attributeFilter:["class"]});}catch(e){}skip();};
+ addEventListener("DOMContentLoaded",watch);addEventListener("yt-navigate-finish",watch);watch();
+}
 }catch(e){}})()"#;
 
 /// Removes the "turn off your ad blocker" layer that covers a page. Only a short layer that floats over the middle of
@@ -1831,30 +1816,11 @@ P.getHighEntropyValues=function(x){return h.call(this,x).then(w)};P.toJSON=funct
 /// hidden to keep the store page clean and the identity Madify's.
 const STOREFIX: &str = r#"(()=>{try{
 if(!/(^|\.)chromewebstore\.google\.com$/.test(location.hostname))return;
-// The "Add to Chrome" button, in any language, opens Madify's installation. Without this the web engine
-// shows its own dialog, which says Microsoft Edge.
 addEventListener('click',e=>{
   const b=e.target.closest&&e.target.closest('button,[role=button]');
   if(!b||!/chrome/i.test(b.innerText||'')||!/\/detail\//.test(location.pathname)||!window.chrome||!chrome.webview)return;
   e.preventDefault();e.stopImmediatePropagation();chrome.webview.postMessage({__madify_add:true});
 },true);
-const BAD=['switch to chrome','get chrome','choose chrome','download chrome','install chrome','available on chrome','to add this extension','chuyển sang chrome','tải chrome','cài đặt chrome','beralih ke chrome','unduh chrome','cambiar a chrome','descargar chrome','切换到 chrome','下载 chrome'];
-const bad=s=>{s=(s||'').toLowerCase();return BAD.some(b=>s.includes(b))};
-const scrub=()=>{
-  for(const d of document.querySelectorAll('[role=dialog],[role=alertdialog]')){ if(bad(d.innerText)) d.remove(); }
-  for(const el of document.querySelectorAll('a,button,[role=button]')){
-    const t=(el.innerText||el.getAttribute('aria-label')||'').trim();
-    if(t && t.length<40 && bad(t)) el.style.display='none';
-  }
-  for(const el of document.querySelectorAll('div[role=alert],section,div')){
-    const t=(el.innerText||'').trim();
-    if(t && t.length<90 && /^(switch to chrome|chuyển sang chrome|beralih ke chrome|cambiar a chrome|切换到\s*chrome)/i.test(t)) el.style.display='none';
-  }
-};
-const go=()=>{try{scrub()}catch(e){}};
-go(); document.addEventListener('DOMContentLoaded',go);
-let q=false; const run=()=>{q=false;go()};
-new MutationObserver(()=>{if(!q){q=true;requestAnimationFrame(run)}}).observe(document.documentElement,{childList:true,subtree:true});
 }catch(e){}})()"#;
 
 /// Windows version number as reported by Chromium browsers.

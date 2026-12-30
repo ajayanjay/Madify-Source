@@ -151,14 +151,9 @@ impl App {
     // ---- welcome ----
 
     pub(super) fn intro_start(&mut self) {
-        self.intro = Some(Intro { step: 0, since: Instant::now() });
-        self.scroll = 0;
-        let _ = unsafe { SetFocus(Some(self.hwnd)) };
-    }
-
-    /// True while something moves quickly; 30 frames per second are enough for the embers on the first screen.
-    pub(super) fn intro_moving(&self) -> bool {
-        self.intro.as_ref().is_some_and(|i| i.since.elapsed() < Duration::from_millis(if i.step == 0 { 2600 } else { 500 }))
+        self.intro = None;
+        self.set.welcomed = true;
+        self.save_settings();
     }
 
     /// 0 = next, 1 = back, 2 = skip everything.
@@ -178,46 +173,7 @@ impl App {
         i.since = Instant::now();
     }
 
-    pub(super) fn paint_intro(&mut self, buf: &Surface) {
-        let Some(i) = &self.intro else { return };
-        let (step, t) = (i.step, i.since.elapsed().as_secs_f32());
-        let (w, h) = (buf.w, buf.h);
-        self.prepare_wall(buf.dc, w, h);
-        let c = Canvas::new(buf);
-        let all = rect(0, 0, w, h);
-        c.fill(&all, 0x120a1c);
-        if let Some((_, sf)) = &self.wall {
-            if sf.w == w && sf.h == h { sf.copy_to(buf.dc, 0, 0) } else { sf.stretch_to(buf.dc, 0, 0, w, h) }
-        }
-        let dpi = self.dpi;
-        let s = move |v: i32| v * dpi / 96;
-        let (ga, gb) = self.grad();
-        let dark = if step == 0 { 235.0 - 105.0 * ease(t / 1.6) } else { 110.0 };
-        c.shade(&all, (dark as u32) << 24 | 0x0c0714);
-        if step == 0 {
-            self.paint_hello(&c, w, h, t);
-        } else {
-            self.paint_choices(&c, buf, w, h, step, ease(t / 0.45));
-            // step dots
-            for n in 0..3 {
-                let on = n + 1 == step as i32;
-                let dw = if on { s(26) } else { s(8) };
-                let x = w / 2 - s(31) + n * s(18) + if n + 1 > step as i32 { s(18) } else { 0 };
-                let r = rect(x, h - s(34), dw, s(8));
-                if on { c.round2(&r, s(4), ga, gb) } else { c.round(&r, s(4), 0x66ffffff) }
-            }
-        }
-        // the window buttons stay
-        for (n, (g, hit)) in [("\u{E8BB}", Hit::Close), ("\u{E922}", Hit::Max), ("\u{E921}", Hit::Min)].into_iter().enumerate() {
-            let r = rect(w - s(46) * (n as i32 + 1), 0, s(46), s(36));
-            let v = self.glow(hit);
-            if v > 0.0 {
-                c.shade(&r, ((v * 160.0) as u32) << 24 | if hit == Hit::Close { 0xe0263c } else { 0x8a7a9a });
-            }
-            c.text(g, &r, &self.fonts.tiny, 0xffffff, CENTER);
-            self.hits.push((r, hit));
-        }
-    }
+    pub(super) fn paint_intro(&mut self, _buf: &Surface) {}
 
     fn paint_hello(&mut self, c: &Canvas, w: i32, h: i32, t: f32) {
         let dpi = self.dpi;

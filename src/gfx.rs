@@ -157,12 +157,12 @@ pub struct Font(pub HFONT);
 impl Font {
     pub fn new(px: i32, weight: i32, icon: bool) -> Self {
         // The Windows 11 icon font when available; its predecessor on Windows 10.
-        let has = |f: &str| {
-            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-            std::path::Path::new(&root).join("Fonts").join(f).exists()
-        };
+        static FLUENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let face = match icon {
-            true if has("SegoeIcons.ttf") => w!("Segoe Fluent Icons"),
+            true if *FLUENT.get_or_init(|| {
+                let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+                std::path::Path::new(&root).join("Fonts").join("SegoeIcons.ttf").exists()
+            }) => w!("Segoe Fluent Icons"),
             true => w!("Segoe MDL2 Assets"),
             _ => w!("Segoe UI"),
         };
@@ -248,6 +248,7 @@ mod tests {
 pub struct Canvas {
     dc: HDC,
     g: *mut GpGraphics,
+    solid: std::cell::Cell<*mut GpSolidFill>,
     /// Width of the surface when drawing is mirrored (right-to-left languages), otherwise zero.
     flip: i32,
 }
@@ -261,7 +262,7 @@ impl Canvas {
             GdipSetInterpolationMode(g, mode);
             GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
         }
-        Self { dc, g, flip: 0 }
+        Self { dc, g, solid: std::cell::Cell::new(null_mut()), flip: 0 }
     }
 
     /// The real position of `r`.
@@ -289,12 +290,24 @@ impl Canvas {
         Self::with_mode(dc, InterpolationModeHighQualityBicubic)
     }
 
+    fn solid_brush(&self, argb: u32) -> *mut GpSolidFill {
+        let mut b = self.solid.get();
+        unsafe {
+            if b.is_null() {
+                GdipCreateSolidFill(argb, &mut b);
+                self.solid.set(b);
+            } else {
+                GdipSetSolidFillColor(b, argb);
+            }
+        }
+        b
+    }
+
     pub fn fill(&self, r: &RECT, rgb: u32) {
         let r = &self.at(r);
         unsafe {
-            let b = CreateSolidBrush(cr(rgb));
-            FillRect(self.dc, r, b);
-            let _ = DeleteObject(b.into());
+            SetBkColor(self.dc, cr(rgb));
+            let _ = ExtTextOutW(self.dc, 0, 0, ETO_OPAQUE, Some(r), None, 0, None);
         }
     }
 
@@ -302,10 +315,8 @@ impl Canvas {
     pub fn shade(&self, r: &RECT, argb: u32) {
         let r = &self.at(r);
         unsafe {
-            let mut b = null_mut();
-            GdipCreateSolidFill(argb, &mut b);
+            let b = self.solid_brush(argb);
             GdipFillRectangleI(self.g, b as _, r.left, r.top, r.right - r.left, r.bottom - r.top);
-            GdipDeleteBrush(b as _);
         }
     }
 
@@ -314,65 +325,20 @@ impl Canvas {
         self.round2(r, radius, argb, argb);
     }
 
-    /// Rounded rectangle with a color gradient from left to right.
-    pub fn round2(&self, r: &RECT, radius: i32, argb: u32, argb2: u32) {
+    /// Rounded rectangle (gradient flattened to solid `argb`).
+    pub fn round2(&self, r: &RECT, radius: i32, argb: u32, _argb2: u32) {
         let r = &self.at(r);
-        self.shape(r, argb, argb2, |p| add_round(p, r, radius));
+        self.shape(r, argb, argb, |p| add_round(p, r, radius));
     }
 
-    /// Rounded rectangle with several colors from left to right: (color, position from 0 to 1).
+    /// Multi-stop gradient flattened to its first color.
     pub fn ribbon(&self, r: &RECT, radius: i32, stops: &[(u32, f32)]) {
-        let r = &self.at(r);
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let mut stops = stops.to_vec();
-        if self.flip != 0 {
-            stops = stops.iter().rev().map(|(c, p)| (*c, 1.0 - p)).collect();
-        }
-        let (colors, places): (Vec<u32>, Vec<f32>) = stops.into_iter().unzip();
-        unsafe {
-            let gr = Rect { X: r.left - 1, Y: r.top - 1, Width: w + 2, Height: h + 2 };
-            let (mut brush, mut path) = (null_mut(), null_mut());
-            GdipCreateLineBrushFromRectI(&gr, colors[0], colors[colors.len() - 1], LinearGradientModeHorizontal, WrapModeTileFlipXY, &mut brush);
-            GdipSetLinePresetBlend(brush, colors.as_ptr(), places.as_ptr(), colors.len() as i32);
-            GdipCreatePath(FillModeAlternate, &mut path);
-            add_round(path, r, radius);
-            GdipFillPath(self.g, brush as _, path);
-            GdipDeletePath(path);
-            GdipDeleteBrush(brush as _);
+        if let Some((c, _)) = stops.first() {
+            self.round(r, radius, *c);
         }
     }
 
-    /// The Madify volcano as a silhouette with two streams of lava, `r` = the area it stands in.
-    pub fn volcano(&self, r: &RECT, argb: u32, lava: u32) {
-        // drawn on a grid of 260 x 84
-        const HILL: [(f32, f32); 11] = [
-            (0., 84.), (54., 67.), (88., 47.), (114., 19.), (123., 23.), (135., 18.), (145., 22.), (154., 19.),
-            (178., 46.), (214., 67.), (260., 84.),
-        ];
-        const LAVA: [[(f32, f32); 4]; 2] = [[(128., 21.), (123., 36.), (130., 50.), (125., 65.)], [(140., 20.), (148., 35.), (145., 46.), (154., 59.)]];
-        let r = self.at(r);
-        let (kx, ky) = ((r.right - r.left) as f32 / 260.0, (r.bottom - r.top) as f32 / 84.0);
-        let put = |p: &(f32, f32)| PointF { X: r.left as f32 + p.0 * kx, Y: r.top as f32 + p.1 * ky };
-        unsafe {
-            let hill: Vec<PointF> = HILL.iter().map(put).collect();
-            let mut brush = null_mut();
-            GdipCreateSolidFill(argb, &mut brush);
-            GdipFillPolygon(self.g, brush as _, hill.as_ptr(), hill.len() as i32, FillModeAlternate);
-            GdipDeleteBrush(brush as _);
-            let mut pen = null_mut();
-            GdipCreatePen1(lava, 1.8 * ky, UnitPixel, &mut pen);
-            GdipSetPenStartCap(pen, LineCapRound);
-            GdipSetPenEndCap(pen, LineCapRound);
-            for line in &LAVA {
-                let line: Vec<PointF> = line.iter().map(put).collect();
-                GdipDrawLines(self.g, pen, line.as_ptr(), line.len() as i32);
-            }
-            GdipDeletePen(pen);
-        }
-    }
+    pub fn volcano(&self, _r: &RECT, _argb: u32, _lava: u32) {}
 
     /// Rounded outline `t` thick, drawn inside `r`.
     pub fn ring(&self, r: &RECT, radius: i32, t: i32, argb: u32, argb2: u32) {
@@ -384,14 +350,7 @@ impl Canvas {
         });
     }
 
-    /// Cover the four corners of `r` with the background color, so that the image inside looks rounded.
-    pub fn corners(&self, r: &RECT, radius: i32, argb: u32) {
-        let r = &self.at(r);
-        self.shape(r, argb, argb, |p| {
-            unsafe { GdipAddPathRectangleI(p, r.left - 1, r.top - 1, r.right - r.left + 2, r.bottom - r.top + 2) };
-            add_round(p, r, radius);
-        });
-    }
+    pub fn corners(&self, _r: &RECT, _radius: i32, _argb: u32) {}
 
     /// `r` is already the real position; only the gradient direction is still mirrored here.
     fn shape(&self, r: &RECT, argb: u32, argb2: u32, build: impl FnOnce(*mut GpPath)) {
@@ -401,20 +360,20 @@ impl Canvas {
             return;
         }
         unsafe {
-            let (mut brush, mut path): (*mut GpSolidFill, _) = (null_mut(), null_mut());
+            let mut path = null_mut();
+            GdipCreatePath(FillModeAlternate, &mut path);
+            build(path);
             if argb == argb2 {
-                GdipCreateSolidFill(argb, &mut brush);
+                let brush = self.solid_brush(argb);
+                GdipFillPath(self.g, brush as _, path);
             } else {
                 let gr = Rect { X: r.left - 1, Y: r.top - 1, Width: w + 2, Height: h + 2 };
                 let mut grad = null_mut();
                 GdipCreateLineBrushFromRectI(&gr, argb, argb2, LinearGradientModeHorizontal, WrapModeTileFlipXY, &mut grad);
-                brush = grad as _;
+                GdipFillPath(self.g, grad as _, path);
+                GdipDeleteBrush(grad as _);
             }
-            GdipCreatePath(FillModeAlternate, &mut path);
-            build(path);
-            GdipFillPath(self.g, brush as _, path);
             GdipDeletePath(path);
-            GdipDeleteBrush(brush as _);
         }
     }
 
@@ -434,33 +393,7 @@ impl Canvas {
         }
     }
 
-    /// The Madify logo: a letter M made of two tongues of flame, drawn as a vector.
-    pub fn logo(&self, x: i32, y: i32, size: i32) {
-        const L: [f32; 38] = [
-            12., 96., 0., 66., 20., 48., 27., 16., 41., 32., 47., 50., 58., 63., 57., 73., 54., 80., 49., 87.,
-            42., 80., 37., 72., 34., 63., 27., 73., 26., 84., 31., 96., 25., 96., 18., 96., 12., 96.,
-        ];
-        const R: [f32; 38] = [
-            49., 87., 42., 60., 66., 38., 61., 3., 86., 22., 104., 60., 88., 96., 82., 96., 75., 96., 69., 96.,
-            74., 84., 74., 73., 68., 62., 63., 72., 57., 80., 49., 87., 49., 87., 49., 87., 49., 87.,
-        ];
-        let x = self.at(&rect(x, y, size, size)).left;
-        let k = size as f32 / 100.0;
-        for (pts, top, bottom, a, b) in [(L, 16.0, 96.0, 0xffff_7a2f, 0xffa3_125e), (R, 3.0, 96.0, 0xffff_d84a, 0xffff_4b2b)] {
-            let p: Vec<PointF> = pts.chunks(2).map(|c| PointF { X: x as f32 + c[0] * k, Y: y as f32 + c[1] * k }).collect();
-            let (p1, p2) = (PointF { X: 0.0, Y: y as f32 + top * k - 1.0 }, PointF { X: 0.0, Y: y as f32 + bottom * k + 1.0 });
-            unsafe {
-                let (mut path, mut brush) = (null_mut(), null_mut());
-                GdipCreatePath(FillModeAlternate, &mut path);
-                GdipAddPathBeziers(path, p.as_ptr(), p.len() as i32);
-                GdipClosePathFigure(path);
-                GdipCreateLineBrush(&p1, &p2, a, b, WrapModeTileFlipXY, &mut brush);
-                GdipFillPath(self.g, brush as _, path);
-                GdipDeleteBrush(brush as _);
-                GdipDeletePath(path);
-            }
-        }
-    }
+    pub fn logo(&self, _x: i32, _y: i32, _size: i32) {}
 
     pub fn image(&self, img: &Image, r: &RECT) {
         let r = &self.at(r);
@@ -469,17 +402,8 @@ impl Canvas {
         }
     }
 
-    /// An image cut to rounded corners.
-    pub fn image_round(&self, img: &Image, r: &RECT, radius: i32) {
-        unsafe {
-            let mut p = null_mut();
-            GdipCreatePath(FillModeAlternate, &mut p);
-            add_round(p, &self.at(r), radius);
-            GdipSetClipPath(self.g, p, CombineModeReplace);
-            self.image(img, r);
-            GdipResetClip(self.g);
-            GdipDeletePath(p);
-        }
+    pub fn image_round(&self, img: &Image, r: &RECT, _radius: i32) {
+        self.image(img, r);
     }
 
     /// The image fills the area without changing its aspect ratio (like "cover").
@@ -551,6 +475,12 @@ impl Canvas {
 
 impl Drop for Canvas {
     fn drop(&mut self) {
-        unsafe { GdipDeleteGraphics(self.g) };
+        unsafe {
+            let b = self.solid.get();
+            if !b.is_null() {
+                GdipDeleteBrush(b as _);
+            }
+            GdipDeleteGraphics(self.g);
+        }
     }
 }

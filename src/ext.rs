@@ -3,7 +3,6 @@ use super::ui::*;
 use super::*;
 use crate::crx::{self, Info};
 use crate::engine::POP_ID;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 
 fn yes() -> bool {
     true
@@ -456,8 +455,6 @@ impl App {
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut p);
             let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW, crate::EXTWIN, None, WS_POPUP, if lang::rtl() { p.x } else { p.x - w }, p.y, w, h, Some(self.hwnd), None, None, None) else { return };
-            let round = DWMWCP_ROUND;
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
             self.ext_pop = Some(ExtPop { hwnd, url, view: None, edge: p.x, top: p.y });
             if !click {
                 let _ = ShowWindow(hwnd, SW_SHOW);

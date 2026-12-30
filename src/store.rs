@@ -431,7 +431,7 @@ pub fn search_template(t: &str) -> Option<String> {
 /// Complete the start of a site name with a site the user knows: bookmarked, or visited more than once.
 /// Returns the completed text and the address to open.
 pub fn complete(q: &str, marks: &[Bookmark], history: &[Visit]) -> Option<(String, String)> {
-    if q.len() < 2 || !q.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)) {
+    if q.is_empty() || !q.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)) {
         return None;
     }
     let low = q.to_ascii_lowercase();
@@ -634,28 +634,46 @@ pub fn shift_mark(marks: &mut Vec<Bookmark>, from: usize, to: usize, whole: bool
     at
 }
 
-/// Find suggestions for the address box: bookmarks first, then recent history.
+/// Find ranked suggestions for the address box: host prefix > host match > title prefix > title > URL.
 pub fn suggest(q: &str, marks: &[Bookmark], history: &[Visit], max: usize) -> Vec<Bookmark> {
     let q = q.trim().to_lowercase();
-    let mut out: Vec<Bookmark> = Vec::new();
-    if q.is_empty() {
-        return out;
+    if q.is_empty() || max == 0 {
+        return Vec::new();
     }
+    let mut scored: Vec<(u8, usize, &str, &str)> = Vec::new();
     let all = marks
         .iter()
-        .map(|b| (&b.url, &b.title))
-        .chain(history.iter().rev().map(|v| (&v.url, &v.title)));
-    for (url, title) in all {
-        if (url.to_lowercase().contains(&q) || title.to_lowercase().contains(&q))
-            && !out.iter().any(|o| o.url == *url)
-        {
-            out.push(Bookmark { url: url.clone(), title: title.clone(), ..Default::default() });
-            if out.len() == max {
-                break;
-            }
+        .map(|b| (b.url.as_str(), b.title.as_str(), true))
+        .chain(history.iter().rev().map(|v| (v.url.as_str(), v.title.as_str(), false)));
+    for (idx, (url, title, is_mark)) in all.enumerate() {
+        let host = host_of(url).strip_prefix("www.").unwrap_or_else(|| host_of(url)).to_lowercase();
+        let u = url.to_lowercase();
+        let t = title.to_lowercase();
+        let base = if host.starts_with(&q) {
+            0
+        } else if host.contains(&q) {
+            1
+        } else if t.starts_with(&q) {
+            2
+        } else if t.contains(&q) {
+            3
+        } else if u.contains(&q) {
+            4
+        } else {
+            continue;
+        };
+        if scored.iter().any(|s| s.2 == url) {
+            continue;
         }
+        let rank = base * 2 + u8::from(!is_mark);
+        scored.push((rank, idx, url, title));
     }
-    out
+    scored.sort_unstable_by_key(|s| (s.0, s.1));
+    scored
+        .into_iter()
+        .take(max)
+        .map(|(_, _, url, title)| Bookmark { url: url.to_string(), title: title.to_string(), ..Default::default() })
+        .collect()
 }
 
 /// Tidy up a DoH server address. "1.1.1.1" or just a server name is completed into a full address.

@@ -597,8 +597,13 @@ pub struct App {
     minimized: bool,
     page_full: bool,
     user_full: bool,
-    windowed: Option<(isize, WINDOWPLACEMENT)>,
+    windowed: Option<(isize, WINDOWPLACEMENT, RECT, bool)>,
     wall: Option<(String, Surface)>,
+    pub(super) back: Option<Surface>,
+    pub(super) part_back: Option<Surface>,
+    pub(super) side_back: Option<Surface>,
+    edit_rect: RECT,
+    seek_rect_cached: RECT,
     painting: Option<std::sync::mpsc::Receiver<Painted>>,
     mem: Vec<(String, u64)>,
     minute: u16,
@@ -816,6 +821,11 @@ impl App {
             user_full: false,
             windowed: None,
             wall: None,
+            back: None,
+            part_back: None,
+            side_back: None,
+            edit_rect: RECT::default(),
+            seek_rect_cached: RECT::default(),
             painting: None,
             mem: vec![],
             minute: 99,
@@ -919,7 +929,7 @@ impl App {
         colors(self.set.accent, self.dark, self.black())
     }
     fn black(&self) -> bool {
-        self.set.mode == 3
+        false
     }
     /// Apply the dark or light theme according to the settings or Windows.
     fn apply_mode(&mut self) {
@@ -1134,15 +1144,27 @@ impl App {
     }
     fn save_place(&mut self) {
         let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        // In full screen, the position from before it is the one remembered.
-        match &self.windowed {
-            Some((_, w)) => wp = *w,
-            None if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_err() => return,
-            None => {}
-        }
-        let show = SHOW_WINDOW_CMD(wp.showCmd as i32);
-        let big = show == SW_SHOWMAXIMIZED || show == SW_SHOWMINIMIZED && wp.flags.contains(WPF_RESTORETOMAXIMIZED);
-        let r = wp.rcNormalPosition;
+        let (big, r) = match &self.windowed {
+            // In full screen, the position from before it is the one remembered.
+            Some((_, w, rect, zoomed)) => {
+                wp = *w;
+                (*zoomed, if *zoomed { wp.rcNormalPosition } else { *rect })
+            }
+            None => {
+                if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_err() {
+                    return;
+                }
+                let show = SHOW_WINDOW_CMD(wp.showCmd as i32);
+                let big = show == SW_SHOWMAXIMIZED || show == SW_SHOWMINIMIZED && wp.flags.contains(WPF_RESTORETOMAXIMIZED);
+                let r = if !big && show != SW_SHOWMINIMIZED {
+                    let mut wr = RECT::default();
+                    if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_ok() { wr } else { wp.rcNormalPosition }
+                } else {
+                    wp.rcNormalPosition
+                };
+                (big, r)
+            }
+        };
         let p = Some(Place(r.left, r.top, r.right, r.bottom, big));
         if p != self.place && Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "jendela.json", &p) {
             self.place = p;
@@ -1725,6 +1747,7 @@ impl App {
 
     fn handle(&mut self, ev: Ev) {
         let mut paint = true;
+        let mut chrome_only = false;
         match ev {
             Ev::EnvReady(Ok(env)) => {
                 self.env_creating = false;
@@ -2232,6 +2255,7 @@ impl App {
                 self.ask_update();
                 self.refresh_exts();
                 paint = self.tick();
+                chrome_only = self.tabs[self.active].shown;
             }
             Ev::Update => self.update_msg(),
             Ev::SceneReady => {
@@ -2387,14 +2411,29 @@ impl App {
                 self.typed = true;
                 let t = self.edit_text();
                 self.sugg = suggest(&t, &self.marks, &self.history, 7);
-                // Only after one more letter at the end: never while erasing, and not for pasted text.
-                let more = t.strip_prefix(self.last_typed.as_str()).is_some_and(|x| x.chars().count() == 1);
+                // Only after one more letter with caret at the end: never while erasing, editing mid-string, or pasting.
+                let mut sel_start: u32 = 0;
+                let mut sel_end: u32 = 0;
+                unsafe {
+                    SendMessageW(
+                        self.edit,
+                        0x00B0, // EM_GETSEL
+                        Some(WPARAM(&mut sel_start as *mut u32 as usize)),
+                        Some(LPARAM(&mut sel_end as *mut u32 as isize)),
+                    );
+                }
+                let t_u16 = t.encode_utf16().count() as u32;
+                let at_end = sel_start == t_u16 && sel_end == t_u16;
+                let fresh_one = t.chars().count() == 1 && !self.last_typed.starts_with(t.as_str());
+                let more = at_end && (fresh_one || t.strip_prefix(self.last_typed.as_str()).is_some_and(|x| x.chars().count() == 1));
                 self.fill = if more && !self.set.no_complete { store::complete(&t, &self.marks, &self.history) } else { None };
                 self.last_typed = t;
                 if let Some((full, _)) = self.fill.clone() {
                     self.set_edit(&full);
-                    // The added part is selected, so the next letter replaces it.
-                    let _ = unsafe { SendMessageW(self.edit, 0x00B1, Some(WPARAM(self.last_typed.len())), Some(LPARAM(full.len() as isize))) };
+                    // The added part is selected, so the next letter replaces it (EM_SETSEL uses UTF-16 code units).
+                    let from = self.last_typed.encode_utf16().count();
+                    let to = full.encode_utf16().count();
+                    let _ = unsafe { SendMessageW(self.edit, 0x00B1, Some(WPARAM(from)), Some(LPARAM(to as isize))) };
                 }
                 self.sugg_sel = -1;
                 self.show_suggest();
@@ -2505,24 +2544,30 @@ impl App {
             }
             Ev::UrlEsc => {
                 self.unfill();
-                if self.sugg.is_empty() {
-                    self.typed = false;
-                    self.shown_url.1 = "\0".into();
-                    self.sync();
-                    if self.cur().page != Page::Home {
-                        self.focus_content();
-                    }
-                }
                 self.hide_suggest();
+                self.typed = false;
+                self.sugg_sel = -1;
+                self.shown_url.1 = "\0".into();
+                self.sync();
+                if self.cur().page != Page::Home {
+                    self.focus_content();
+                }
             }
             Ev::UrlArrow(d) => {
                 if !self.sugg.is_empty() {
-                    let n = self.sugg.len() as i32;
-                    self.sugg_sel = if self.sugg_sel < 0 && d < 0 { n - 1 } else { (self.sugg_sel + d).rem_euclid(n) };
-                    let u = self.sugg[self.sugg_sel as usize].url.clone();
-                    self.set_edit(&u);
+                    self.fill = None;
+                    let total = self.sugg.len() as i32 + 1;
+                    let next = ((self.sugg_sel + 1 + d).rem_euclid(total)) - 1;
+                    self.sugg_sel = next;
+                    let text = if next < 0 {
+                        self.last_typed.clone()
+                    } else {
+                        self.sugg[next as usize].url.clone()
+                    };
+                    self.set_edit(&text);
+                    let end = text.encode_utf16().count();
                     unsafe {
-                        SendMessageW(self.edit, 0x00B1, Some(WPARAM(u.len())), Some(LPARAM(u.len() as isize)));
+                        SendMessageW(self.edit, 0x00B1, Some(WPARAM(end)), Some(LPARAM(end as isize)));
                         let _ = InvalidateRect(Some(self.popup), None, false);
                     }
                 }
@@ -2581,7 +2626,10 @@ impl App {
             }
             Ev::DlTick => {
                 self.dl_poll();
-                paint = !self.minimized;
+                let pill = self.dl_pill_w(self.content.right) > 0;
+                let dl_page = self.tabs[self.active].page == Page::Downloads;
+                paint = !self.minimized && (dl_page || pill);
+                chrome_only = !dl_page && self.tabs[self.active].shown;
             }
             Ev::LoginDone => self.login_done(),
             Ev::SyncDone => self.sync_done(),
@@ -2616,7 +2664,10 @@ impl App {
                 VK_LEFT => self.intro_go(!lang::rtl() as _),
                 _ => paint = false,
             },
-            Ev::Anim => self.step(),
+            Ev::Anim => {
+                self.step();
+                chrome_only = self.intro.is_none() && self.tabs[self.active].shown;
+            }
             Ev::Theme => {
                 paint = self.set.mode == 0 && crate::system_dark() != self.dark;
                 if paint {
@@ -2676,7 +2727,15 @@ impl App {
         self.sync();
         self.drive();
         if paint {
-            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+            if chrome_only && !self.set.side_tabs {
+                let top = self.chrome_h();
+                if top > 0 {
+                    let r = RECT { left: 0, top: 0, right: self.content.right.max(1), bottom: top };
+                    let _ = unsafe { InvalidateRect(Some(self.hwnd), Some(&r), false) };
+                }
+            } else {
+                let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+            }
         }
     }
 
@@ -2686,7 +2745,7 @@ impl App {
         let ms = match self.moving() {
             false => 0,
             true if self.easing() => 15,
-            true => 33, // only the loading circle: 30 frames per second is enough
+            true => 66, // loading circle only: ~15 FPS cuts DWM redraws in half
         };
         if ms != self.anim_ms {
             self.anim_ms = ms;
@@ -2963,10 +3022,15 @@ impl App {
         self.save_all();
         self.maybe_sync();
         let mut changed = self.burn_out();
-        if !self.minimized {
+        let need_mem = self.tool(ui::METER)
+            || self.tabs[self.active].page == Page::Settings
+            || (self.set.wallpaper == "tema:0" && self.set.live_wall)
+            || self.doused.is_some()
+            || self.set.mem_limit > 0;
+        if !self.minimized && need_mem {
             let before = self.mem_total();
             self.mem = engine::memory_report(self.env.as_ref());
-            changed |= before != self.mem_total();
+            changed |= (self.tool(ui::METER) || self.tabs[self.active].page == Page::Settings) && before != self.mem_total();
         }
         // The lava only changes on a clear shift, so that the wallpaper is not repainted back and forth.
         let level = self.heat() * 4.0;
@@ -3174,8 +3238,12 @@ impl App {
         let reserve = self.s(34) + self.omni_icons();
         let w = (o.right - o.left - reserve - self.offer_w).max(0);
         let x = side_x(o.left + self.s(34), w, r.right);
+        let er = rect(x, o.top + (o.bottom - o.top - h) / 2, w, h);
         unsafe {
-            let _ = SetWindowPos(self.edit, None, x, o.top + (o.bottom - o.top - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            if er != self.edit_rect {
+                self.edit_rect = er;
+                let _ = SetWindowPos(self.edit, None, er.left, er.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             let want = !self.bar_hidden();
             if IsWindowVisible(self.edit).as_bool() != want && !min {
                 let _ = ShowWindow(self.edit, if want { SW_SHOWNA } else { SW_HIDE });
@@ -3193,9 +3261,11 @@ impl App {
         let b = self.seek_rect();
         let w = (b.right - b.left - self.s(80)).max(0);
         let x = side_x(self.content.left + b.left + self.s(40), w, r.right);
+        let sr = rect(x, b.top + (b.bottom - b.top - h) / 2, w, h);
         unsafe {
-            if self.seek_shown() && !min {
-                let _ = SetWindowPos(self.seek_box, None, x, b.top + (b.bottom - b.top - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            if self.seek_shown() && !min && sr != self.seek_rect_cached {
+                self.seek_rect_cached = sr;
+                let _ = SetWindowPos(self.seek_box, None, sr.left, sr.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             if IsWindowVisible(self.seek_box).as_bool() != want && !min {
                 if !want && GetFocus() == self.seek_box {
@@ -3225,19 +3295,36 @@ impl App {
         unsafe {
             if self.full() && self.windowed.is_none() {
                 let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                let zoomed = IsZoomed(self.hwnd).as_bool();
                 let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
                 let _ = GetWindowPlacement(self.hwnd, &mut wp);
-                self.windowed = Some((style, wp));
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(self.hwnd, &mut wr);
+                self.windowed = Some((style, wp, wr, zoomed));
                 let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
                 let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as isize));
                 let m = mi.rcMonitor;
                 let _ = SetWindowPos(self.hwnd, None, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOZORDER | SWP_FRAMECHANGED);
             } else if !self.full() {
-                if let Some((style, wp)) = self.windowed.take() {
+                if let Some((style, wp, wr, zoomed)) = self.windowed.take() {
                     SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
                     let _ = SetWindowPlacement(self.hwnd, &wp);
-                    let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                    if zoomed {
+                        let _ = ShowWindow(self.hwnd, SW_SHOWMAXIMIZED);
+                        let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                    } else {
+                        // Restore the exact pre-fullscreen rect so snapped left/right windows stay snapped.
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            None,
+                            wr.left,
+                            wr.top,
+                            wr.right - wr.left,
+                            wr.bottom - wr.top,
+                            SWP_NOZORDER | SWP_FRAMECHANGED,
+                        );
+                    }
                 }
             }
         }
@@ -3262,7 +3349,8 @@ impl App {
         if self.filled().is_some() {
             let t = self.last_typed.clone();
             self.set_edit(&t);
-            let _ = unsafe { SendMessageW(self.edit, 0x00B1, Some(WPARAM(t.len())), Some(LPARAM(t.len() as isize))) };
+            let end = t.encode_utf16().count();
+            let _ = unsafe { SendMessageW(self.edit, 0x00B1, Some(WPARAM(end)), Some(LPARAM(end as isize))) };
         }
         self.fill = None;
     }

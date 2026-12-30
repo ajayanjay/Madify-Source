@@ -48,7 +48,7 @@ pub const DNS: [(&str, &str, &str); 8] = [
 /// Sections of the settings: name, description, icon, and the title of the group that starts there.
 const SECTIONS: [(&str, &str, &str, &str); 10] = [
     ("Umum", "Bahasa, pencarian, dan browser default", "\u{E713}", "Sehari-hari"),
-    ("Tampilan", "Tema, wallpaper, dan bentuk jendela", "\u{E790}", ""),
+    ("Tampilan", "Tema dan bentuk jendela", "\u{E790}", ""),
     ("Tab", "Susunan tab, tab yang tidur, dan Tab Bara", "\u{E737}", ""),
     ("Unduhan", "Tempat berkas disimpan", "\u{E896}", ""),
     ("Privasi", "Iklan, pelacak, dan jejak", "\u{EA18}", "Perlindungan"),
@@ -108,7 +108,7 @@ pub(super) const TOOLS: [(&str, &str); 12] = [
     ("\u{E71B}", "Salin alamat"), ("\u{E714}", "Unduh media"),
 ];
 /// Parts of the start page that can be hidden. `Settings::home` depends on this order, so do not change it.
-const HOMES: [(&str, &str); 5] = [("\u{E823}", "Jam"), ("\u{E916}", "Format 12 jam"), ("\u{E77B}", "Sapaan dan tanggal"), ("\u{E734}", "Bookmark"), ("\u{E700}", "Tombol di bawah")];
+const HOMES: [(&str, &str); 5] = [("\u{E823}", "Jam"), ("\u{E916}", "Format 12 jam"), ("\u{E77B}", "Tanggal"), ("\u{E734}", "Bookmark"), ("\u{E700}", "Tombol di bawah")];
 const CLOCK: usize = 0;
 const HALF: usize = 1;
 const HELLO: usize = 2;
@@ -119,7 +119,7 @@ const RELOAD: usize = 1;
 const HOME: usize = 2;
 const TRANSLATE: usize = 3;
 const STAR: usize = 4;
-const METER: usize = 5;
+pub(super) const METER: usize = 5;
 pub(super) const EXTS: usize = 6;
 pub(super) const HISTORY: usize = 7;
 pub(super) const MARKS: usize = 8;
@@ -269,7 +269,7 @@ impl App {
         lerp(self.grad().0 & 0xffffff, 0, 0.18)
     }
     pub(super) fn glow(&self, h: Hit) -> f32 {
-        self.anim.get(&h).copied().unwrap_or(0.0)
+        if self.hover == Some(h) { 1.0 } else { 0.0 }
     }
 
     // ---- animation ----
@@ -279,39 +279,16 @@ impl App {
     }
 
     pub(super) fn moving(&self) -> bool {
-        !self.minimized && (self.easing() || self.intro.is_some() || self.tabs.iter().any(|t| t.loading))
+        false
     }
     /// A button or switch is changing.
     pub(super) fn easing(&self) -> bool {
-        self.intro_moving()
-            || self.hover.is_some_and(|h| self.glow(h) < 1.0)
-            || self.anim.keys().any(|h| Some(*h) != self.hover)
-            || self.toggles().iter().zip(self.tog).any(|(t, v)| v != *t as u8 as f32)
+        false
     }
 
-    /// One animation step. The timer only runs while something moves.
+    /// Snap toggle switches immediately (animations stripped).
     pub(super) fn step(&mut self) {
-        if let Some(h) = self.hover {
-            self.anim.entry(h).or_insert(0.0);
-        }
-        let hover = self.hover;
-        self.anim.retain(|h, v| {
-            let to = if Some(*h) == hover { 1.0 } else { 0.0 };
-            *v += (to - *v) * 0.34;
-            if (to - *v).abs() < 0.03 {
-                *v = to;
-            }
-            *v > 0.0
-        });
-        let on = self.toggles();
-        for (v, t) in self.tog.iter_mut().zip(on) {
-            let to = t as u8 as f32;
-            *v += (to - *v) * 0.30;
-            if (to - *v).abs() < 0.03 {
-                *v = to;
-            }
-        }
-        self.spin = (self.spin + if self.anim_ms > 20 { 14.0 } else { 7.0 }) % 360.0;
+        self.tog = self.toggles().map(|t| t as u8 as f32);
     }
 
     // ---- components ----
@@ -618,11 +595,19 @@ impl App {
         if r.right <= 0 || r.bottom <= 0 {
             return;
         }
+        fn take_buf(slot: &mut Option<Surface>, dc: HDC, w: i32, h: i32) -> Surface {
+            let (w, h) = (w.max(1), h.max(1));
+            match slot.take() {
+                Some(s) if s.w == w && s.h == h => s,
+                _ => Surface::new(dc, w, h),
+            }
+        }
         if self.intro.is_some() {
-            let buf = Surface::new(dc, r.right, r.bottom);
+            let buf = take_buf(&mut self.back, dc, r.right, r.bottom);
             self.hits.clear();
             self.paint_intro(&buf);
             buf.copy_to(dc, 0, 0);
+            self.back = Some(buf);
             return;
         }
         let web = self.tabs[self.active].shown;
@@ -631,41 +616,41 @@ impl App {
         if h == 0 {
             return;
         }
-        let buf = Surface::new(dc, r.right, h);
+        let buf = take_buf(&mut self.back, dc, r.right, h);
         self.hits.clear();
         let side = self.content.left;
         if !web {
             self.scroll_max = 0;
             // A page is always drawn from zero on the left, then moved to the right of the side tab bar.
             let real = self.content;
-            let part = (side > 0).then(|| Surface::new(dc, real.right - side, h));
-            let whole = &buf;
-            let buf = part.as_ref().unwrap_or(whole);
+            let part = (side > 0).then(|| take_buf(&mut self.part_back, dc, real.right - side, h));
+            let target = part.as_ref().unwrap_or(&buf);
             self.content = RECT { left: 0, right: real.right - side, ..real };
             match self.tabs[self.active].page {
-                Page::Home => self.paint_home(buf),
-                Page::Settings => self.paint_settings(buf),
-                Page::Downloads => self.paint_downloads(buf),
-                Page::Extensions => self.paint_exts(buf),
+                Page::Home => self.paint_home(target),
+                Page::Settings => self.paint_settings(target),
+                Page::Downloads => self.paint_downloads(target),
+                Page::Extensions => self.paint_exts(target),
                 Page::Web if self.tabs[self.active].err.is_some() => {
                     let (t, u) = self.tabs[self.active].err.unwrap_or_default();
-                    self.paint_error(&Canvas::new(&buf), t, u);
+                    self.paint_error(&Canvas::new(target), t, u);
                 }
                 Page::Web => {
-                    let c = Canvas::new(&buf);
+                    let c = Canvas::new(target);
                     let a = self.content;
                     c.fill(&a, self.col().page);
                     let (cx, cy, d) = (a.right / 2, (a.top + a.bottom) / 2, self.s(76));
                     c.logo(cx - self.s(19), cy - self.s(20), self.s(38));
-                    c.arc(&rect(cx - d / 2, cy - d / 2, d, d), self.s(3), op(self.ac()), self.spin, 100.0);
+                    let _ = (cx, cy, d);
                 }
-                _ => self.paint_list(buf),
+                _ => self.paint_list(target),
             }
-            self.paint_bar(buf);
+            self.paint_bar(target);
             self.content = real;
-            if let Some(p) = &part {
+            if let Some(p) = part {
                 self.hits.iter_mut().for_each(|(r, _)| (r.left, r.right) = (r.left + side, r.right + side));
-                p.place(whole, side, 0);
+                p.place(&buf, side, 0);
+                self.part_back = Some(p);
             }
         }
         if top > 0 {
@@ -674,11 +659,13 @@ impl App {
             self.paint_chrome(&buf, r.right);
         }
         if side > 0 {
-            let bar = Surface::new(dc, side, r.bottom - top);
+            let bar = take_buf(&mut self.side_back, dc, side, r.bottom - top);
             self.paint_side(&bar, top);
             bar.copy_to(if web { dc } else { buf.dc }, side_x(0, side, r.right), top);
+            self.side_back = Some(bar);
         }
         buf.copy_to(dc, 0, 0);
+        self.back = Some(buf);
         if self.scroll > self.scroll_max {
             // The page became shorter (a row was deleted, the window grew): paint again at a valid position.
             self.scroll = self.scroll_max;
@@ -1031,9 +1018,6 @@ impl App {
             c.round(&rect(r.left + s(10), r.bottom - s(3), full, s(2)), s(1), op(k.field));
             c.round2(&rect(r.left + s(10), r.bottom - s(3), len, s(2)), s(1), 0xffe0_2a55, 0xffff_a63a);
             c.round(&rect(r.left + s(8) + len, r.bottom - s(5), s(6), s(6)), s(3), 0xffff_d070);
-        } else if on {
-            let (m, half) = ((r.left + r.right) / 2, s(32).min(tw / 4));
-            c.round2(&rect(m - half, r.bottom - s(3), half * 2, s(3)), s(2), ga, gb);
         }
         if t.group != 0 {
             if let Some(col) = self.groups.get(t.group as usize - 1).map(|g| g.color) {
@@ -1049,9 +1033,7 @@ impl App {
         if tw >= s(40) {
             let iy = r.top + s(8);
             let ir = rect(x, iy, s(16), s(16));
-            if t.loading {
-                c.arc(&ir, s(2), op(ac), self.spin, 260.0);
-            } else if t.burn.is_some() && t.page != Page::Web {
+            if t.burn.is_some() && t.page != Page::Web {
                 c.text("\u{ECAD}", &ir, &self.fonts.icon, 0xffa63a, CENTER);
             } else if t.page == Page::Web {
                 self.badge(c, &t.url, t.label(), x, iy, s(16), t.icon.as_ref());
@@ -1167,7 +1149,7 @@ impl App {
 
     /// The start page without a wallpaper: one flat color that follows the theme.
     fn plain_wall(&self) -> bool {
-        self.set.wallpaper == PLAIN
+        true
     }
 
     /// Wallpaper key; the Living Crater changes with the memory use and the time of day.
@@ -1179,38 +1161,8 @@ impl App {
         self.set.wallpaper.clone()
     }
 
-    /// Prepare the wallpaper bitmap. Built-in themes are painted on another thread so that the interface does not
-    /// stutter.
-    pub(super) fn prepare_wall(&mut self, dc: HDC, w: i32, h: i32) {
-        let key = self.wall_key();
-        if self.wall.as_ref().is_some_and(|(k, s)| *k == key && s.w == w && s.h == h) {
-            return;
-        }
-        if let Some(i) = key.strip_prefix("file:").and_then(|n| Image::from_file(&self.dir.join(n))) {
-            let sf = Surface::new(dc, w, h);
-            let c = Canvas::hq(sf.dc);
-            c.cover(&i, w, h);
-            c.round(&rect(-9, -9, w + 18, h + 18), 1, 0x4d000000); // darken it so that text stays readable
-            drop(c);
-            self.wall = Some((key, sf));
-        } else if self.painting.is_none() {
-            let mut p = key.strip_prefix("tema:").unwrap_or("0").split('|').map(|n| n.parse::<usize>().unwrap_or(0));
-            let (n, heat, phase) = (p.next().unwrap_or(0), p.next().unwrap_or(2), p.next().unwrap_or(3));
-            if self.wall.is_none() {
-                // A version at one eighth of the size, ready in an instant, so that the screen is never empty.
-                let (sw, sh) = ((w / 8).max(1), (h / 8).max(1));
-                let px = scene::render(n, heat as f32 / 4.0, phase, sw as usize, sh as usize);
-                self.wall = Some(("kecil".into(), Surface::from_pixels(dc, &px, sw, sh)));
-            }
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.painting = Some(rx);
-            let hwnd = self.hwnd.0 as isize;
-            std::thread::spawn(move || {
-                let px = scene::render(n, heat as f32 / 4.0, phase, w as usize, h as usize);
-                let _ = tx.send((key, w, h, px));
-                let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_SCENE, WPARAM(0), LPARAM(0)) };
-            });
-        }
+    pub(super) fn prepare_wall(&mut self, _dc: HDC, _w: i32, _h: i32) {
+        self.wall = None;
     }
 
     fn paint_home(&mut self, buf: &Surface) {
@@ -1249,20 +1201,9 @@ impl App {
                 let left = end.saturating_duration_since(Instant::now()).as_secs();
                 trf("Tab Bara  ·  hangus dalam {} menit  ·  tanpa riwayat", &[&left.div_ceil(60)])
             }
-            None => {
-                let hello = match t.wHour {
-                    4..=10 => tr("Selamat pagi"),
-                    11..=14 => tr("Selamat siang"),
-                    15..=17 => tr("Selamat sore"),
-                    _ => tr("Selamat malam"),
-                };
-                match self.first_name() {
-                    Some(n) => format!("{hello}, {n}  ·  {}", date(&t, false)),
-                    None => format!("{hello}  ·  {}", date(&t, false)),
-                }
-            }
+            None => String::new(),
         };
-        if self.part(CLOCK) {
+        if false && self.part(CLOCK) {
             let time = if self.part(HALF) { format!("{}:{:02}", (t.wHour + 11) % 12 + 1, t.wMinute) } else { format!("{:02}:{:02}", t.wHour, t.wMinute) };
             shadow(&time, rect(0, y, w, s(112)), &self.fonts.clock);
             if self.part(HALF) {
@@ -1334,7 +1275,6 @@ impl App {
         if count > 0 {
             chips.push(("\u{EA18}", trf("{} iklan dan pelacak diblokir", &[&count]), Hit::Shield));
         }
-        chips.push(("\u{E790}", tr("Wallpaper").into(), Hit::Wall));
         for (g, text, hit) in chips {
             let tw = c.text_width(&text, &self.fonts.semi);
             let cw = tw + s(54);
@@ -1582,17 +1522,14 @@ impl App {
             LOOK => {
                 self.group(f, "Tema");
                 self.set_themes(c, f);
-                self.group(f, "Wallpaper");
-                self.set_walls(c, buf, f);
-                self.set_toggle(c, f, "Kawah Hidup", "Lava di wallpaper Kawah membesar saat memori naik, langitnya ikut jam", 3);
                 self.group(f, "Jendela");
-                self.set_pick(c, f, "Mode warna", "Otomatis mengikuti Windows. AMOLED memakai hitam pekat", &["Otomatis", "Gelap", "Terang", "AMOLED"], self.set.mode.min(3) as usize, MODE);
+                self.set_pick(c, f, "Mode warna", "Otomatis mengikuti Windows", &["Otomatis", "Gelap", "Terang"], self.set.mode.min(2) as usize, MODE);
                 let sel = SCALES.iter().position(|v| *v == self.set.scale).unwrap_or(1);
                 self.set_pick(c, f, "Ukuran tampilan", "Tab, toolbar, dan menu. Halaman web tidak ikut", &["90%", "100%", "110%", "125%", "150%"], sel, SCALE);
                 self.set_toggle(c, f, "Tampilan ringkas", "Bar tab dan toolbar lebih pendek, halaman lebih luas", 10);
                 self.set_toggle(c, f, "Gelapkan situs", "Situs tanpa mode gelap ikut gelap selama Madify memakai warna gelap", 15);
                 self.set_button(c, f, "Tombol toolbar", "Pilih tombol yang tampil, atau klik kanan di toolbar", "Atur", 11, false);
-                self.set_button(c, f, "Halaman awal", "Pilih yang tampil: jam, sapaan, bookmark, dan tombol", "Atur", 12, false);
+                self.set_button(c, f, "Halaman awal", "Pilih yang tampil: tanggal, bookmark, dan tombol", "Atur", 12, false);
                 self.set_toggle(c, f, "Bar bookmark", "Deretan bookmark di bawah kotak alamat", 1);
                 if self.set.bookmark_bar {
                     self.set_toggle(c, f, "Bar bookmark hanya di tab baru", "Disembunyikan saat membuka situs", 8);
@@ -1746,7 +1683,6 @@ impl App {
                 if crate::store::package().is_none() {
                     self.set_toggle(c, f, "Beri tahu versi baru", "Madify menanyakan rilis terbaru ke GitHub", 4);
                 }
-                self.set_button(c, f, "Putar ulang sambutan", "Animasi pembuka dan pilihan awal", "Putar", 6, false);
             }
         }
     }
@@ -1770,6 +1706,7 @@ impl App {
     }
 
     fn paint_settings(&mut self, buf: &Surface) {
+        self.tog = self.toggles().map(|t| t as u8 as f32);
         let c = Canvas::new(&buf);
         let k = self.col();
         let dpi = self.dpi;
@@ -2077,8 +2014,8 @@ impl App {
     }
 
     pub(super) fn mode_row(&mut self, c: &Canvas, r: RECT) {
-        let sel = self.set.mode.min(3) as usize;
-        self.pick_row(c, r, "Mode warna", "Otomatis mengikuti Windows. AMOLED memakai hitam pekat", &["Otomatis", "Gelap", "Terang", "AMOLED"], sel, MODE);
+        let sel = self.set.mode.min(2) as usize;
+        self.pick_row(c, r, "Mode warna", "Otomatis mengikuti Windows", &["Otomatis", "Gelap", "Terang"], sel, MODE);
     }
 
     pub(super) fn limit_row(&mut self, c: &Canvas, r: RECT) {
@@ -2688,7 +2625,7 @@ impl App {
                 }
                 Modal::HomeMenu => {
                     let mut v = vec![item("", "Yang tampil di halaman awal", "", None)];
-                    v.extend(HOMES.iter().enumerate().map(|(i, t)| Item { on: self.part(i), ..item(t.0, t.1, "", Some(Ev::HomePart(i as u8))) }));
+                    v.extend(HOMES.iter().enumerate().filter(|(i, _)| *i != CLOCK && *i != HALF).map(|(i, t)| Item { on: self.part(i), ..item(t.0, t.1, "", Some(Ev::HomePart(i as u8))) }));
                     v.push(sep());
                     v.push(item("\u{E7A7}", "Kembalikan bawaan", "", Some(Ev::HomePart(TOOL_RESET))));
                     self.open_menu(v, 290, 15, None);

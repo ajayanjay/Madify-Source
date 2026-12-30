@@ -26,7 +26,7 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use windows::core::{w, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData, COPYDATASTRUCT};
@@ -128,13 +128,9 @@ pub fn system_dark() -> bool {
 
 /// Match the window frame with the application theme (title color: Windows 11 only).
 pub unsafe fn frame_mode(hwnd: HWND, dark: bool, bar: u32) {
-    let (on, cap) = (BOOL::from(dark), gfx::cr(bar));
+    let _ = bar;
+    let on = BOOL::from(dark);
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as *const _, 4);
-    let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &cap as *const _ as *const _, 4);
-    // Bezel-less look: remove the window border line (DWMWA_COLOR_NONE). The resize frame remains but is
-    // invisible, so the window can still be resized.
-    let none: u32 = 0xFFFF_FFFE;
-    let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &none as *const _ as *const _, 4);
 }
 
 /// Windows' own menu (right-click in an input box) turns dark or light like Madify. The functions only have
@@ -166,9 +162,9 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
         ..Default::default()
     };
     RegisterClassW(&base);
-    RegisterClassW(&WNDCLASSW { lpszClassName: POPUP, lpfnWndProc: Some(popup_proc), style: CS_DROPSHADOW, ..base });
-    RegisterClassW(&WNDCLASSW { lpszClassName: MENU, lpfnWndProc: Some(menu_proc), style: CS_DROPSHADOW, ..base });
-    RegisterClassW(&WNDCLASSW { lpszClassName: EXTWIN, lpfnWndProc: Some(ext_proc), style: CS_DROPSHADOW, ..base });
+    RegisterClassW(&WNDCLASSW { lpszClassName: POPUP, lpfnWndProc: Some(popup_proc), style: WNDCLASS_STYLES(0), ..base });
+    RegisterClassW(&WNDCLASSW { lpszClassName: MENU, lpfnWndProc: Some(menu_proc), style: WNDCLASS_STYLES(0), ..base });
+    RegisterClassW(&WNDCLASSW { lpszClassName: EXTWIN, lpfnWndProc: Some(ext_proc), style: WNDCLASS_STYLES(0), ..base });
 
     let dpi = GetDpiForSystem() as i32;
     let hwnd = CreateWindowExW(
@@ -189,10 +185,6 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     let menu = CreateWindowExW(
         WS_EX_TOOLWINDOW, MENU, None, WS_POPUP, 0, 0, 10, 10, Some(hwnd), None, Some(inst), None,
     )?;
-    let round = DWMWCP_ROUND;
-    for w in [popup, menu] {
-        let _ = DwmSetWindowAttribute(w, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
-    }
     let app = App::new(hwnd, edit, popup, menu, dir, private, GetDpiForWindow(hwnd));
     APP.set(Some(app));
     // A tab has to exist first: ShowWindow triggers WM_SIZE immediately.
