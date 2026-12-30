@@ -49,7 +49,7 @@ pub const DNS: [(&str, &str, &str); 8] = [
 const SECTIONS: [(&str, &str, &str, &str); 10] = [
     ("Umum", "Bahasa, pencarian, dan browser default", "\u{E713}", "Sehari-hari"),
     ("Tampilan", "Tema dan bentuk jendela", "\u{E790}", ""),
-    ("Tab", "Susunan tab, tab yang tidur, dan Tab Bara", "\u{E737}", ""),
+    ("Tab", "Susunan tab dan tab yang tidur", "\u{E737}", ""),
     ("Unduhan", "Tempat berkas disimpan", "\u{E896}", ""),
     ("Privasi", "Iklan, pelacak, dan jejak", "\u{EA18}", "Perlindungan"),
     ("DNS", "Server alamat yang dipakai Madify", "\u{E774}", ""),
@@ -90,10 +90,7 @@ struct Flow {
 
 // Setting keys carried by Hit::Set.
 const WALL: u8 = 0;
-const PLAIN: &str = "polos";
 /// Places in the wallpaper gallery after the built-in themes.
-const OWN_TILE: usize = scene::NAMES.len();
-const PLAIN_TILE: usize = OWN_TILE + 1;
 const ACCENT: u8 = 1;
 const MODE: u8 = 2;
 const SLEEP: u8 = 3;
@@ -131,7 +128,6 @@ const MEDIA: usize = 11;
 pub(super) const LINK: usize = 10;
 pub(super) const TOOL_RESET: u8 = 99;
 const LIMIT: u8 = 8;
-const BURN: u8 = 9;
 pub(super) const LANG: u8 = 10;
 const DNSKEY: u8 = 11;
 /// Remove one site from the list that is never put to sleep.
@@ -152,7 +148,6 @@ const SCALES: [u32; 5] = [90, 100, 110, 125, 150];
 const SLEEPS: [u64; 4] = [15, 30, 60, 300];
 const DISCARDS: [u64; 4] = [0, 5, 15, 30];
 const LIMITS: [u64; 4] = [0, 500, 800, 1500];
-const BURNS: [u64; 4] = [5, 10, 30, 60];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Look {
@@ -250,7 +245,7 @@ pub(super) const TOGGLES: usize = 19;
 /// Every switch in the settings, in the order of the numbers used by `toggle_row`.
 pub(super) fn toggles(s: &Settings) -> [bool; TOGGLES] {
     [
-        s.adblock, s.bookmark_bar, s.restore, s.live_wall, s.updates, s.side_tabs, s.ram_cache, s.drive_sync, s.bar_home, s.side_slim, s.compact, s.mark_icons,
+        s.adblock, s.bookmark_bar, s.restore, false, s.updates, s.side_tabs, s.ram_cache, s.drive_sync, s.bar_home, s.side_slim, s.compact, s.mark_icons,
         s.no_autoplay, s.ask_dl, !s.no_gpu, s.web_dark, s.plain_icons, !s.no_notes, !s.no_complete,
     ]
 }
@@ -606,7 +601,6 @@ impl App {
         if self.intro.is_some() {
             let buf = take_buf(&mut self.back, dc, r.right, r.bottom);
             self.hits.clear();
-            self.paint_intro(&buf);
             buf.copy_to(dc, 0, 0);
             self.back = Some(buf);
             return;
@@ -641,7 +635,6 @@ impl App {
                     let a = self.content;
                     c.fill(&a, self.col().page);
                     let (cx, cy, d) = (a.right / 2, (a.top + a.bottom) / 2, self.s(76));
-                    c.logo(cx - self.s(19), cy - self.s(20), self.s(38));
                     let _ = (cx, cy, d);
                 }
                 _ => self.paint_list(target),
@@ -735,7 +728,6 @@ impl App {
             let r = rect(s(10), h - s(NOTICE) + s(4), w - s(20), s(NOTICE - 12));
             c.round2(&r, s(16), ga, gb);
             c.round(&inset(&r, s(1)), s(15), op(lerp(k.field, ga & 0xffffff, 0.10)));
-            c.logo(r.left + s(16), r.top + s(11), s(32));
             let close = rect(r.right - s(42), r.top + s(11), s(32), s(32));
             self.button(&c, close, "\u{E8BB}", Hit::NoNews, true, Some(k.dim));
             let label = if self.fetching { "Mengunduh…" } else { "Perbarui" };
@@ -804,7 +796,7 @@ impl App {
         }
 
         let t = &self.tabs[self.active];
-        let (page, loading, burn) = (t.page, t.loading, t.burn.is_some());
+        let (page, loading) = (t.page, t.loading);
         let back = page != Page::Home;
         let fwd = if page == Page::Web { t.fwd } else { !t.url.is_empty() };
         let url = t.url.clone();
@@ -839,7 +831,6 @@ impl App {
         c.round(&o, s(17), op(k.field));
         self.hits.push((o, Hit::Omni));
         let (g, fg) = match page {
-            Page::Web if burn => ("\u{ECAD}", 0xffa63a),
             Page::Web if url.starts_with("https://") => ("\u{E72E}", ac),
             Page::Web if url.starts_with("chrome-extension://") => ("\u{E721}", k.dim),
             Page::Web => ("\u{E7BA}", 0xffb03a),
@@ -996,7 +987,6 @@ impl App {
         let k = self.col();
         let dpi = self.dpi;
         let s = move |v: i32| v * dpi / 96;
-        let (ga, gb) = self.grad();
         let ac = self.ac();
         let down = |r: RECT| RECT { top: r.top + dy, bottom: r.bottom + dy, ..r };
         let t = &self.tabs[i];
@@ -1010,16 +1000,7 @@ impl App {
         } else if dy == 0 && i + 1 < self.tabs.len() && i + 1 != self.active {
             c.fill(&rect(r.right + s(1), r.top + s(10), 1, s(13)), k.hover);
         }
-        if let Some(end) = t.burn {
-            // the fuse of an Ember tab: shortens until the tab burns out
-            let total = (self.set.burn_min * 60).max(1) as f32;
-            let left = (end.saturating_duration_since(Instant::now()).as_secs_f32() / total).clamp(0.0, 1.0);
-            let full = r.right - r.left - s(20);
-            let len = ((full as f32 * left) as i32).max(s(4));
-            c.round(&rect(r.left + s(10), r.bottom - s(3), full, s(2)), s(1), op(k.field));
-            c.round2(&rect(r.left + s(10), r.bottom - s(3), len, s(2)), s(1), 0xffe0_2a55, 0xffff_a63a);
-            c.round(&rect(r.left + s(8) + len, r.bottom - s(5), s(6), s(6)), s(3), 0xffff_d070);
-        }
+
         if t.group != 0 {
             if let Some(col) = self.groups.get(t.group as usize - 1).map(|g| g.color) {
                 let gc = 0xff00_0000 | Self::GROUP_COLS[(col as usize - 1) % 6];
@@ -1034,9 +1015,7 @@ impl App {
         if tw >= s(40) {
             let iy = r.top + s(8);
             let ir = rect(x, iy, s(16), s(16));
-            if t.burn.is_some() && t.page != Page::Web {
-                c.text("\u{ECAD}", &ir, &self.fonts.icon, 0xffa63a, CENTER);
-            } else if t.page == Page::Web {
+            if t.page == Page::Web {
                 self.badge(c, &t.url, t.label(), x, iy, s(16), t.icon.as_ref());
             } else {
                 let g = match t.page {
@@ -1049,7 +1028,6 @@ impl App {
                     _ => "",
                 };
                 if g.is_empty() {
-                    c.logo(x - s(1), iy - s(1), s(18));
                 } else {
                     c.text(g, &ir, &self.fonts.icon, ac, CENTER);
                 }
@@ -1153,19 +1131,6 @@ impl App {
         true
     }
 
-    /// Wallpaper key; the Living Crater changes with the memory use and the time of day.
-    fn wall_key(&self) -> String {
-        if self.set.wallpaper == "tema:0" && self.set.live_wall {
-            let hour = unsafe { GetLocalTime() }.wHour;
-            return format!("tema:0|{}|{}", self.lava, scene::phase(hour));
-        }
-        self.set.wallpaper.clone()
-    }
-
-    pub(super) fn prepare_wall(&mut self, _dc: HDC, _w: i32, _h: i32) {
-        self.wall = None;
-    }
-
     fn paint_home(&mut self, buf: &Surface) {
         let (w, h) = (self.content.right.max(1), (self.content.bottom - self.content.top).max(1));
         let top = self.content.top;
@@ -1173,7 +1138,6 @@ impl App {
         if plain {
             self.wall = None;
         } else {
-            self.prepare_wall(buf.dc, w, h);
         }
         let c = Canvas::new(&buf);
         match &self.wall {
@@ -1196,14 +1160,6 @@ impl App {
         };
         let t = unsafe { GetLocalTime() };
         let y = top + (h / 2 - s(232)).max(s(4));
-        let burn = self.tabs[self.active].burn;
-        let line = match burn {
-            Some(end) => {
-                let left = end.saturating_duration_since(Instant::now()).as_secs();
-                trf("Tab Bara  ·  hangus dalam {} menit  ·  tanpa riwayat", &[&left.div_ceil(60)])
-            }
-            None => String::new(),
-        };
         if false && self.part(CLOCK) {
             let time = if self.part(HALF) { format!("{}:{:02}", (t.wHour + 11) % 12 + 1, t.wMinute) } else { format!("{:02}:{:02}", t.wHour, t.wMinute) };
             shadow(&time, rect(0, y, w, s(112)), &self.fonts.clock);
@@ -1217,10 +1173,6 @@ impl App {
                 c.text(am, &r, f, ink, LEFT);
             }
         }
-        // The time left in an Ember tab is always visible.
-        if burn.is_some() {
-            shadow(&line, rect(0, y + s(112), w, s(26)), &self.fonts.bold);
-        }
 
         let tiles_top = if self.part(SEARCH) {
             let bw = s(600).min(w - s(40));
@@ -1231,7 +1183,6 @@ impl App {
             let line = (dpi * 3 / 192).max(1);
             c.round2(&inset(&b, -line), s(28) + line, op(ga), op(gb));
             c.round(&b, s(28), if plain { op(k.field) } else { 0xff241c2a });
-            c.logo(b.left + s(17), b.top + s(14), s(27));
             c.text(tr("Cari di web atau ketik alamat"), &rect(b.left + s(58), b.top, bw - s(120), s(56)), &self.fonts.bold, lerp(if plain { k.dim } else { 0xb9b1c8 }, ink, v), LEFT);
             let go = rect(b.right - s(48), b.top + s(8), s(40), s(40));
             c.text("\u{E721}", &go, &self.fonts.icon, ink, CENTER);
@@ -1277,16 +1228,13 @@ impl App {
         let by = top + h - s(52);
         let mut x = s(16);
         let count = engine::BLOCK_COUNT.get();
-        let mut chips: Vec<(&str, String, Hit)> = vec![("\u{ECAD}", tr("Tab Bara").into(), Hit::Burn)];
+        let mut chips: Vec<(&str, String, Hit)> = Vec::new();
         if count > 0 {
             chips.push(("\u{EA18}", trf("{} iklan dan pelacak diblokir", &[&count]), Hit::Shield));
         }
         for (g, text, hit) in chips {
             let tw = c.text_width(&text, &self.fonts.semi);
             let cw = tw + s(54);
-            if hit == Hit::Wall {
-                x = w - cw - s(16);
-            }
             let r = rect(x, by, cw, s(38));
             let v = self.glow(hit);
             if v > 0.0 {
@@ -1429,61 +1377,8 @@ impl App {
         }
     }
 
-    /// Wallpapers: three of them, or all when asked for. The one in use is always among them.
-    fn set_walls(&mut self, c: &Canvas, buf: &Surface, f: &mut Flow) {
-        let mut texts = scene::NAMES.to_vec();
-        texts.extend(["Wallpaper home page", "Gambar sendiri", "Polos"]);
-        if !self.want(f, &texts) {
-            return;
-        }
-        let k = self.col();
-        let dpi = self.dpi;
-        let s = move |v: i32| v * dpi / 96;
-        let (more, pick) = (if self.walls_all { "Tampilkan sedikit" } else { "Lihat semua" }, "Pilih gambar");
-        let bw = [more, pick].map(|t| c.text_width(tr(t), &self.fonts.semi) + s(40));
-        let beside = f.w >= s(520) + bw[0].max(bw[1]);
-        let room = if beside { f.w - bw[0].max(bw[1]) - s(32) } else { f.w };
-        // All of them fill the whole width.
-        let cols = if self.walls_all { ((f.w + s(14)) / s(194)).max(2) } else { 3 };
-        let tw = if self.walls_all { (f.w - (cols - 1) * s(14)) / cols } else { ((room - s(28)) / 3).min(s(210)) };
-        let (th, step) = (tw * 9 / 16, tw * 9 / 16 + s(38));
-        let used = if self.set.wallpaper.starts_with("file:") {
-            OWN_TILE
-        } else if self.plain_wall() {
-            PLAIN_TILE
-        } else {
-            (0..OWN_TILE).find(|i| self.set.wallpaper == format!("tema:{i}")).unwrap_or(0)
-        };
-        let tiles: Vec<usize> = if self.walls_all { (0..=PLAIN_TILE).collect() } else { vec![0, 1, used.max(2)] };
-        let side = beside && !self.walls_all;
-        let h = (tiles.len() as i32 + cols - 1) / cols * step;
-        let top = self.next(c, f, h + if side { 0 } else { s(48) }).top + s(4);
-        self.make_thumbs(buf.dc, tw, th);
-        let own = self.set.wallpaper.strip_prefix("file:").map(str::to_string);
-        if own.is_some() && self.own_thumb.as_ref().is_none_or(|(n, t)| Some(n) != own.as_ref() || t.w != tw) {
-            let sf = Surface::new(buf.dc, tw, th);
-            let name = own.unwrap_or_default();
-            if let Some(i) = Image::from_file(&self.dir.join(&name)) {
-                Canvas::hq(sf.dc).cover(&i, tw, th);
-            }
-            self.own_thumb = Some((name, sf));
-        }
-        for (n, i) in tiles.into_iter().enumerate() {
-            let n = n as i32;
-            self.wall_tile(c, buf, rect(f.x + n % cols * (tw + s(14)), top + n / cols * step, tw, th), i, k.page);
-        }
-        let (a, b) = if side {
-            let x = f.x + 3 * (tw + s(14)) + s(4);
-            (rect(x, top + th / 2 - s(41), bw[0], s(36)), rect(x, top + th / 2 + s(5), bw[1], s(36)))
-        } else {
-            (rect(f.x, top + h, bw[0], s(36)), rect(f.x + bw[0] + s(10), top + h, bw[1], s(36)))
-        };
-        self.pill(c, a, "", more, Hit::Set(BUTTON, 18), false);
-        self.pill(c, b, "", pick, Hit::Set(BUTTON, 19), false);
-    }
-
     /// Every setting of one section.
-    fn paint_section(&mut self, c: &Canvas, buf: &Surface, f: &mut Flow, sec: usize) {
+    fn paint_section(&mut self, c: &Canvas, _buf: &Surface, f: &mut Flow, sec: usize) {
         let k = self.col();
         let dpi = self.dpi;
         let s = move |v: i32| v * dpi / 96;
@@ -1568,10 +1463,6 @@ impl App {
                     }
                 }
                 self.set_button(c, f, "Padamkan", "Tidurkan semua tab lain sekarang, tanpa menutupnya", "Padamkan", 5, false);
-                self.group(f, "Tab Bara");
-                let sel = BURNS.iter().position(|v| *v == self.set.burn_min).unwrap_or(1);
-                self.set_pick(c, f, "Tab Bara: waktu hangus", "Tab privat yang menutup dirinya sendiri", &["5 menit", "10 menit", "30 menit", "1 jam"], sel, BURN);
-                self.set_button(c, f, "Buka Tab Bara", &trf("Riwayat dan cookie-nya ikut hangus. {}", &[&keys::text(Cmd::Burn)]), "Nyalakan", 4, false);
             }
             LOADS_SEC => {
                 let to = if self.set.downloads.is_empty() { crate::media::default_dir().display().to_string() } else { self.set.downloads.clone() };
@@ -1680,7 +1571,6 @@ impl App {
                 let v = trf("Versi {}", &[&env!("CARGO_PKG_VERSION")]);
                 if self.want(f, &[&v]) {
                     let y = self.next(c, f, s(112)).top;
-                    c.logo(f.x, y + s(4), s(84));
                     c.text("Madify", &rect(f.x + s(108), y + s(2), f.w - s(108), s(40)), &self.fonts.head, k.text, LEFT);
                     c.text(&v, &rect(f.x + s(108), y + s(42), f.w - s(108), s(24)), &self.fonts.bold, ac, LEFT);
                     let e = trf("Aplikasi ditulis dengan Rust  ·  Mesin web: WebView2 {}", &[&engine::version()]);
@@ -1757,8 +1647,7 @@ impl App {
         c.text(&title, &rect(x, y0, w - hill, s(40)), &self.fonts.head, k.text, LEFT);
         c.text(&sub, &rect(x, y0 + s(40), w - hill, s(24)), &self.fonts.ui, k.dim, LEFT);
         if hill > 0 {
-            c.volcano(&RECT { left: x + w - hill, top: y0 + s(4), right: x + w, bottom: y0 + s(68) }, op(lerp(k.page, ga, 0.24)), op(gb));
-        }
+            }
         self.scroll_max = (f.y + self.scroll + s(28) - area.bottom).max(0);
 
         // the menu and the search box, drawn last so that they are always on top
@@ -1811,7 +1700,6 @@ impl App {
         c.ribbon(&r, s(16), &[(d0, 0.0), (d0, 0.12), (d1, 0.26), (op(lerp(a, b, 0.28)), 0.62), (op(b), 1.0)]);
         let mut right = r.right - s(20) - taken;
         if right - r.left >= s(560) {
-            c.volcano(&RECT { left: right - s(240), top: r.top + s(10), right, bottom: r.bottom }, 0xd11d1020, op(b));
             right -= s(240);
         }
         let w = right - r.left - s(36);
@@ -1833,79 +1721,6 @@ impl App {
         self.card(c, &r, 0.0);
         self.chip(c, (r.left + r.right) / 2 - s(26), r.top + s(56), s(52), glyph);
         c.text(text, &rect(r.left + s(16), r.top + s(94), r.right - r.left - s(32), s(32)), &self.fonts.bold, self.col().dim, CENTER);
-    }
-
-    /// Thumbnails of every theme, rebuilt when their size changes.
-    pub(super) fn make_thumbs(&mut self, dc: HDC, w: i32, h: i32) {
-        if self.thumbs.first().is_none_or(|t| t.w != w || t.h != h) {
-            self.thumbs = (0..scene::NAMES.len())
-                .map(|i| Surface::from_pixels(dc, &scene::render(i, 0.5, 3, w as usize, h as usize), w, h))
-                .collect();
-        }
-    }
-
-    /// One wallpaper tile; the index after the last theme means the user's own image. `bg` = the color behind it.
-    pub(super) fn wall_tile(&mut self, c: &Canvas, buf: &Surface, r: RECT, i: usize, bg: u32) {
-        let k = self.col();
-        let dpi = self.dpi;
-        let s = move |v: i32| v * dpi / 96;
-        let (ga, gb) = self.grad();
-        let ac = self.ac();
-        let hit = Hit::Set(WALL, i as u8);
-        let (last, plain) = (i == OWN_TILE, i == PLAIN_TILE);
-        let own = self.set.wallpaper.starts_with("file:");
-        let on = if last { own } else if plain { self.plain_wall() } else { self.set.wallpaper == format!("tema:{i}") };
-        let g = self.glow(hit);
-        if plain {
-            c.fill(&r, k.page);
-        } else if last && !own {
-            c.fill(&r, k.page);
-            c.text("\u{E710}", &r, &self.fonts.big, lerp(k.dim, ac, g), CENTER);
-        } else if last {
-            if let Some((_, t)) = &self.own_thumb {
-                t.place(buf, r.left, r.top);
-            }
-        } else {
-            self.thumbs[i].place(buf, r.left, r.top);
-        }
-        c.corners(&r, s(14), op(bg));
-        if plain || last && !own {
-            // These two have the color of the page, so an outline shows where they are.
-            c.ring(&r, s(14), 1, op(k.hover), op(k.hover));
-        }
-        if on {
-            c.ring(&inset(&r, -s(3)), s(17), s(3), ga, gb);
-            let b = rect(r.right - s(32), r.top + s(8), s(24), s(24));
-            c.round2(&b, s(12), ga, gb);
-            c.text("\u{E73E}", &b, &self.fonts.tiny, 0xffffff, CENTER);
-        } else if g > 0.0 {
-            let a = ((g * 255.0) as u32) << 24;
-            c.ring(&inset(&r, -s(2)), s(16), s(2), a | ga & 0xffffff, a | gb & 0xffffff);
-        }
-        let name = if last { "Gambar sendiri" } else if plain { "Polos" } else { scene::NAMES[i] };
-        c.text(tr(name), &rect(r.left + s(4), r.bottom + s(5), r.right - r.left - s(8), s(24)), &self.fonts.semi, if on { k.text } else { lerp(k.dim, k.text, g) }, LEFT);
-        self.hits.push((RECT { bottom: r.bottom + s(28), ..r }, hit));
-    }
-
-    pub(super) fn accent_row(&mut self, c: &Canvas, r: RECT) {
-        let dpi = self.dpi;
-        let s = move |v: i32| v * dpi / 96;
-        let left = r.right - s(14) - THEMES.len() as i32 * s(37);
-        self.row_card(c, r, "Tema", THEMES[self.set.accent.min(THEMES.len() - 1)].0, left, 0.0);
-        for (i, a) in THEMES.iter().enumerate() {
-            let hit = Hit::Set(ACCENT, i as u8);
-            let d = rect(left + i as i32 * s(37) + s(5), r.top + s(20), s(28), s(28));
-            let g = self.glow(hit);
-            if self.set.accent == i {
-                c.ring(&inset(&d, -s(4)), s(18), s(2), op(a.1), op(a.2));
-            }
-            let p = inset(&d, s(2) - (g * s(2) as f32) as i32);
-            c.round2(&p, (p.right - p.left) / 2, op(a.1), op(a.2));
-            if self.set.accent == i {
-                c.text("\u{E73E}", &d, &self.fonts.icon, 0xffffff, CENTER);
-            }
-            self.hits.push((d, hit));
-        }
     }
 
     // ---- DNS ----
@@ -2007,7 +1822,6 @@ impl App {
         self.card(c, &rect(x, y, w, s(320)), 0.0);
         let (ga, gb) = self.grad();
         c.round2(&rect(a.right / 2 - s(40), y + s(30), s(80), s(80)), s(26), 0x38 << 24 | ga & 0xffffff, 0x38 << 24 | gb & 0xffffff);
-        c.logo(a.right / 2 - s(24), y + s(46), s(48));
         c.text(tr(title), &rect(x + s(16), y + s(126), w - s(32), s(40)), &self.fonts.head, k.text, CENTER);
         let host = host_of(&self.tabs[self.active].url).to_string();
         c.text(&host, &rect(x + s(16), y + s(166), w - s(32), s(24)), &self.fonts.semi, self.ac(), CENTER);
@@ -2017,16 +1831,6 @@ impl App {
         let l = a.right / 2 - (bw + dw + s(10)) / 2;
         self.pill(c, rect(l, y + s(242), bw, s(42)), "\u{E72C}", "Coba lagi", Hit::Reload, true);
         self.pill(c, rect(l + bw + s(10), y + s(242), dw, s(42)), "\u{E774}", "Pilih DNS", Hit::PickDns, false);
-    }
-
-    pub(super) fn mode_row(&mut self, c: &Canvas, r: RECT) {
-        let sel = self.set.mode.min(2) as usize;
-        self.pick_row(c, r, "Mode warna", "Otomatis mengikuti Windows", &["Otomatis", "Gelap", "Terang"], sel, MODE);
-    }
-
-    pub(super) fn limit_row(&mut self, c: &Canvas, r: RECT) {
-        let sel = LIMITS.iter().position(|v| *v == self.set.mem_limit).unwrap_or(2);
-        self.pick_row(c, r, "Batas memori", "Lewat batas, tab lain langsung ditidurkan", &["Mati", "500 MB", "800 MB", "1.5 GB"], sel, LIMIT);
     }
 
     /// A row with a segmented choice on the right.
@@ -2080,8 +1884,6 @@ impl App {
     pub(super) fn set_option(&mut self, key: u8, v: u8) {
         let i = v as usize;
         match key {
-            WALL if i < scene::NAMES.len() => self.handle(Ev::Wallpaper(format!("tema:{i}"))),
-            WALL if i == PLAIN_TILE => self.handle(Ev::Wallpaper(PLAIN.into())),
             WALL => self.modals.push(Modal::PickImage),
             ACCENT => {
                 self.set.accent = i.min(THEMES.len() - 1);
@@ -2107,7 +1909,6 @@ impl App {
                 self.side_show(false);
             }
             LIMIT => self.set.mem_limit = LIMITS[i.min(3)],
-            BURN => self.set.burn_min = BURNS[i.min(3)],
             LANG => {
                 self.set.lang = i.min(lang::LANGS.len() - 1);
                 lang::set(self.set.lang);
@@ -2137,7 +1938,6 @@ impl App {
                 }
                 1 => self.set.bookmark_bar = !self.set.bookmark_bar,
                 2 => self.set.restore = !self.set.restore,
-                3 => self.set.live_wall = !self.set.live_wall,
                 5 => self.side_turn(),
                 8 => self.set.bar_home = !self.set.bar_home,
                 9 => self.set.side_slim = !self.set.side_slim,
@@ -2176,8 +1976,6 @@ impl App {
                 3 => {
                     let _ = std::process::Command::new("explorer.exe").arg(&self.dir).spawn();
                 }
-                4 => self.command(Cmd::Burn),
-                6 => self.intro_start(),
                 7 => self.restart_engine(),
                 8 => {
                     if let Err(e) = crate::shell::ask_default() {
@@ -2376,7 +2174,6 @@ impl App {
                     let mut v = vec![
                         slim("\u{E710}", "Tab baru", Cmd::NewTab),
                         slim("\u{E727}", "Jendela privat", Cmd::Private),
-                        slim("\u{ECAD}", "Tab Bara", Cmd::Burn),
                         slim("\u{E7A7}", "Buka lagi tab tertutup", Cmd::Reopen),
                         sep(),
                         step("\u{E738}", "", Cmd::ZoomOut),
@@ -2441,15 +2238,12 @@ impl App {
                         item("\u{E8C8}", "Duplikat tab", "", Some(Ev::Duplicate(id))),
                         item(if muted { "\u{E767}" } else { "\u{E74F}" }, if muted { "Bunyikan tab" } else { "Bisukan tab" }, "", Some(Ev::Mute(id))),
                     ];
-                    if self.index(id).is_some_and(|i| self.tabs[i].burn.is_some()) {
-                        v.push(item("\u{ECAD}", "Isi ulang waktu hangus", "", Some(Ev::Refuel(id))));
-                    }
                     let side = if self.set.side_tabs { "Tab mendatar" } else { "Tab vertikal" };
                     v.push(cmd("\u{E8FD}", side, "", Cmd::SideTabs));
                     let pinned = self.index(id).is_some_and(|i| self.tabs[i].pinned);
                     v.push(item(if pinned { "\u{E77A}" } else { "\u{E718}" }, if pinned { "Lepas sematan" } else { "Sematkan tab" }, "", Some(Ev::Pin(id))));
                     // Ember tabs and private windows must not leave site names in the settings.
-                    let site = self.index(id).map(|i| &self.tabs[i]).filter(|t| t.page == Page::Web && t.burn.is_none() && !self.private);
+                    let site = self.index(id).map(|i| &self.tabs[i]).filter(|t| t.page == Page::Web && !self.private);
                     if let Some(u) = site.map(|t| t.url.clone()).filter(|u| store::site_of(u).is_some()) {
                         v.push(Item { on: store::on_site(&self.set.awake, &u), ..item("\u{E706}", "Jangan tidurkan situs ini", "", Some(Ev::Awake(u))) });
                     }
@@ -2569,22 +2363,6 @@ impl App {
                 Modal::AskFolder(f) => {
                     let n = self.marks.iter().filter(|m| m.folder == f).count();
                     self.open_ask(trf("Hapus folder {} beserta {} bookmark di dalamnya? Tindakan ini tidak bisa dibatalkan.", &[&f, &n]), "Hapus", Some(Ev::FolderDel(f)), true)
-                }
-                Modal::WallMenu => {
-                    let cur = self.set.wallpaper.clone();
-                    let mut v: Vec<Item> = scene::NAMES
-                        .iter()
-                        .enumerate()
-                        .map(|(i, n)| {
-                            let w = format!("tema:{i}");
-                            Item { look: Look::Row, glyph: "\u{E91B}", text: tr(n).to_string(), key: String::new(), on: cur == w, ev: Some(Ev::Wallpaper(w)) }
-                        })
-                        .collect();
-                    v.push(Item { look: Look::Row, glyph: "\u{E91B}", text: tr("Polos").into(), key: String::new(), on: cur == PLAIN, ev: Some(Ev::Wallpaper(PLAIN.into())) });
-                    v.push(sep());
-                    v.push(Item { look: Look::Row, glyph: "\u{E8B9}", text: tr("Pilih gambar sendiri").into(), key: String::new(), on: cur.starts_with("file:"), ev: Some(Ev::PickImage) });
-                    v.push(item("\u{E713}", "Pengaturan tampilan", "", Some(Ev::Section(LOOK))));
-                    self.open_menu(v, 250, 5, Some(Hit::Wall));
                 }
                 Modal::ImportMenu => {
                     let mut v: Vec<Item> = crate::shell::sources().into_iter().map(|(n, f)| item("\u{E734}", &n, "", Some(Ev::Import(f)))).collect();
@@ -3457,7 +3235,6 @@ impl App {
                                 self.avatar(&c, &rect(r.left + s(12), r.top + s(11), s(44), s(44)));
                             } else {
                                 c.round(&rect(r.left + s(12), r.top + s(11), s(44), s(44)), s(14), 0xf01a1522);
-                                c.logo(r.left + s(19), r.top + s(18), s(30));
                             }
                             let who = self.account.as_ref().map_or("Madify", |a| &a.name);
                             c.text(who, &rect(r.left + s(68), r.top + s(10), s(200), s(26)), &self.fonts.title, 0xffffff, LEFT);

@@ -32,11 +32,8 @@ pub struct Settings {
     /// 0 = follow Windows, 1 = dark, 2 = light.
     pub mode: u8,
     /// The Crater wallpaper follows memory use and the time of day.
-    pub live_wall: bool,
     /// MB; above this, other tabs are put to sleep at once. 0 = no limit.
     pub mem_limit: u64,
-    /// Minutes until an Ember tab burns out.
-    pub burn_min: u64,
     /// Index in `lang::LANGS`; 0 = English.
     pub lang: usize,
     /// Index in `ui::DNS`, and a DoH address typed by the user.
@@ -118,9 +115,7 @@ impl Default for Settings {
             wallpaper: "tema:0".into(),
             accent: 0,
             mode: 0,
-            live_wall: true,
             mem_limit: 800,
-            burn_min: 10,
             lang: 0,
             dns: 0,
             dns_own: String::new(),

@@ -555,3 +555,9 @@ Arahkan kursor ke tepi kiri jendela untuk membukanya|Move the cursor to the left
 Buka saat disentuh|Open on hover|Abrir al pasar el cursor|悬停时打开|فتح عند مرور المؤشر|Mở khi di chuột|При наведении
 Selalu terbuka|Always open|Siempre abierto|始终打开|مفتوحة دائمًا|Luôn mở|Всегда открыта
 Hanya ikon|Icons only|Solo iconos|仅图标|أيقونات فقط|Chỉ biểu tượng|Только значки
+Tema dan bentuk jendela|Themes and window shape|Themes and window shape|Themes and window shape|Themes and window shape|Themes and window shape|Themes and window shape
+Susunan tab dan tab yang tidur|Tab layout and sleeping tabs|Tab layout and sleeping tabs|Tab layout and sleeping tabs|Tab layout and sleeping tabs|Tab layout and sleeping tabs|Tab layout and sleeping tabs
+Otomatis mengikuti Windows|Automatically follows Windows|Automatically follows Windows|Automatically follows Windows|Automatically follows Windows|Automatically follows Windows|Automatically follows Windows
+Pilih yang tampil: kolom pencarian, bookmark, dan tombol|Choose what shows: search bar, bookmarks, and buttons|Choose what shows: search bar, bookmarks, and buttons|Choose what shows: search bar, bookmarks, and buttons|Choose what shows: search bar, bookmarks, and buttons|Choose what shows: search bar, bookmarks, and buttons|Choose what shows: search bar, bookmarks, and buttons
+Kolom pencarian|Search bar|Search bar|Search bar|Search bar|Search bar|Search bar
+Tanggal|Date|Date|Date|Date|Date|Date

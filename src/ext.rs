@@ -118,7 +118,7 @@ impl App {
         if self.exts.is_empty() || self.private {
             return;
         }
-        let Some(v) = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) else { return };
+        let Some(v) = self.tabs.iter().find_map(|t| t.view.as_ref()) else { return };
         self.arm_scripts();
         v.sync_exts(self.exts.iter().map(|e| (e.id.clone(), crx::folder(&self.dir, &e.id), e.on, e.gone)).collect());
         let old = self.has_stale();
@@ -144,7 +144,7 @@ impl App {
         if self.private || names.is_empty() {
             return;
         }
-        for v in self.tabs.iter().filter(|t| t.burn.is_none()).filter_map(|t| t.view.as_ref()) {
+        for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
             v.arm_scripts(&names);
         }
     }
@@ -398,7 +398,7 @@ impl App {
         }
         // Without a site tab, the web engine loads it again when the first site is opened (see `sync_exts`), or
         // reads the new folder the next time it starts.
-        let view = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref());
+        let view = self.tabs.iter().find_map(|t| t.view.as_ref());
         match view {
             Some(v) => v.reload_ext(id.into(), &folder, self.exts[i].on, false),
             None => {

@@ -36,9 +36,8 @@ const fn act(id: &'static str, label: &'static str, cmd: Cmd, main: u32, also: &
     Act { id, label, cmd, main, also }
 }
 
-pub const ACTS: [Act; 22] = [
+pub const ACTS: [Act; 21] = [
     act("new-tab", "Tab baru", Cmd::NewTab, ctrl(VK_T), &[ctrl(VK_N)]),
-    act("ember", "Tab Bara", Cmd::Burn, ctrl_shift(VK_E), &[]),
     act("close-tab", "Tutup tab", Cmd::CloseTab, ctrl(VK_W), &[ctrl(VK_F4)]),
     act("reopen", "Buka lagi tab tertutup", Cmd::Reopen, ctrl_shift(VK_T), &[]),
     act("next-tab", "Tab berikutnya", Cmd::NextTab, ctrl(VK_TAB), &[ctrl(VK_NEXT)]),
@@ -181,7 +180,6 @@ mod tests {
         assert_eq!(find(ctrl(VK_T)), Some(Cmd::NewTab));
         assert_eq!(find(ctrl(VK_N)), Some(Cmd::NewTab));
         assert_eq!(find(ctrl_shift(VK_T)), Some(Cmd::Reopen));
-        assert_eq!(find(ctrl_shift(VK_E)), Some(Cmd::Burn));
         assert_eq!(find(alt(VK_P)), Some(Cmd::Pip));
         assert_eq!(find(alt(VK_T)), Some(Cmd::Translate));
         assert_eq!(find(ctrl(VK_9)), Some(Cmd::TabN(8)));

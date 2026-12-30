@@ -134,7 +134,6 @@ pub fn create_env(dir: &Path, dns: &str, grab: &str, lean: bool, soft: bool) -> 
     if write_dns(&dir.join("mesin").join("EBWebView"), dns) {
         DNS_ON.with(|d| *d.borrow_mut() = dns.into());
     }
-    crate::inspeksi::prepare(&dir.join("mesin").join("EBWebView"));
     let opts = CoreWebView2EnvironmentOptions::default();
     unsafe {
         // The disk cache is limited to 100 MB; tabs from the same site share one process.

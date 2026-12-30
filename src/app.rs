@@ -10,7 +10,6 @@ use crate::icon;
 use crate::keys;
 use crate::lang::{self, tr, trf};
 use crate::update;
-use crate::scene;
 use crate::store::{self, *};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -83,7 +82,7 @@ type Painted = (String, i32, i32, Vec<u32>);
 pub enum Cmd {
     NewTab, CloseTab, Reopen, NextTab, PrevTab, TabN(usize), FocusUrl, Reload, Back, Forward, Home,
     Star, History, Bookmarks, Downloads, Settings, Memory, Private, ToggleBar, Fullscreen, Print, SavePage,
-    ZoomIn, ZoomOut, ZoomReset, Quit, Burn, Unfull,
+    ZoomIn, ZoomOut, ZoomReset, Quit, Unfull,
     Pip, SideTabs, Extensions, Reader, Translate, Media,
 }
 
@@ -189,7 +188,6 @@ pub enum Ev {
     FolderAsk(String),
     FolderDel(String),
     DelHistory(usize),
-    Wallpaper(String),
     PickedImage(PathBuf),
     ClearHistory,
     ClearData,
@@ -226,9 +224,6 @@ pub enum Ev {
     Douse,
     /// Open settings at a given section.
     Section(usize),
-    /// Refill the time of an Ember tab.
-    Refuel(u64),
-    PickImage,
     ForceQuit,
     PopMove(i32, i32),
     PopClick(i32, i32),
@@ -333,7 +328,6 @@ pub enum Modal {
     AskFolder(String),
     AskNotes(engine::NoteAsk, String),
     NotesOff,
-    WallMenu,
     ImportMenu,
     ImportFile,
     ImportPass,
@@ -374,9 +368,9 @@ pub const SEEK_ID: i32 = 2;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Hit {
     Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Side, Back, Forward, Reload, Home, Star, Reader, Translate, Media, Menu, Omni, Tool(u8),
-    Mark(usize), Folder(usize), MoreMarks(usize), Wall, Row(usize), RowDel(usize), ClearHistory, AddMark, Seek, SeekClear, Bar,
-    Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
-    Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
+    Mark(usize), Folder(usize), MoreMarks(usize), Row(usize), RowDel(usize), ClearHistory, AddMark, Seek, SeekClear, Bar,
+    Close, Max, Min, Meter, Shield, Nav(usize), Set(u8, u8), Group(u8),
+    Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Login, Logout,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -439,8 +433,6 @@ struct Tab {
     seen: Instant,
     /// Its video is showing in a small window, so this tab is not put to sleep.
     pip: bool,
-    /// Ember tab: when this tab burns out.
-    burn: Option<Instant>,
     /// Pinned tab: shown compactly on the left and never put to sleep.
     pinned: bool,
     /// Color group, 0 = no group, 1..=6 = color.
@@ -502,7 +494,7 @@ fn colors(theme: usize, dark: bool, black: bool) -> Colors {
 /// Height of the notification card below the toolbar.
 const NOTICE: i32 = 66;
 
-struct Fonts { ui: Font, semi: Font, title: Font, hello: Font, big: Font, bold: Font, small: Font, icon: Font, clock: Font, head: Font, tiny: Font }
+struct Fonts { ui: Font, semi: Font, title: Font, bold: Font, small: Font, icon: Font, clock: Font, head: Font, tiny: Font }
 
 impl Fonts {
     fn new(d: i32) -> Self {
@@ -511,8 +503,6 @@ impl Fonts {
             ui: Font::new(s(13), 400, false),
             semi: Font::new(s(13), 400, false),
             title: Font::new(s(18), 400, false),
-            hello: Font::new(s(42), 300, false),
-            big: Font::new(s(30), 400, true),
             bold: Font::new(s(14), 400, false),
             small: Font::new(s(12), 400, false),
             icon: Font::new(s(14), 400, true),
@@ -615,7 +605,6 @@ pub struct App {
     menu_at: Option<POINT>,
     /// Sites that asked to show notifications since Madify was opened.
     note_asked: Vec<String>,
-    anim: HashMap<Hit, f32>,
     /// Switch positions 0..1: ad blocking, bookmarks bar, tab restore, Living Crater.
     tog: [f32; ui::TOGGLES],
     /// The cursor is over the compact side tabs, and whether that bar is currently widened.
@@ -743,7 +732,6 @@ impl App {
     pub fn new(hwnd: HWND, edit: HWND, popup: HWND, menu: HWND, dir: PathBuf, private: bool, dpi: u32) -> Self {
         let mut set: Settings = load(&dir, "pengaturan.json").unwrap_or_else(|| Settings { lang: lang::first(), ..Default::default() });
         set.sleep_secs = set.sleep_secs.clamp(5, 3600);
-        set.burn_min = set.burn_min.clamp(1, 240);
         set.engine = set.engine.min(ENGINES.len() - 1);
         engine::ADBLOCK.set(set.adblock);
         let home = dir.clone();
@@ -833,7 +821,6 @@ impl App {
             menu,
             pop: None,
             pop_closed: None, menu_at: None, note_asked: Vec::new(),
-            anim: HashMap::new(),
             tog,
             side_hot: false,
             side_open: false,
@@ -916,7 +903,8 @@ impl App {
         }
         self.activate(self.active);
         if !self.private && !self.set.welcomed {
-            self.intro_start();
+            self.set.welcomed = true;
+            self.save_settings();
         }
         self.sync();
         self.drive();
@@ -944,9 +932,6 @@ impl App {
             EDIT_COLORS.set((cr(self.col().text), cr(self.col().field), self.edit_brush));
             let _ = DeleteObject(old.into());
             engine::LOOK.set((self.dark, self.col().page));
-            let c = self.col();
-            crate::inspeksi::colors(self.dark, c.bar, c.text);
-            crate::inspeksi::panels(self.dark, [if self.dark { c.page } else { c.field }, c.bar, c.field, c.hover, c.text, c.dim, self.ac(), self.deep()]);
             post(Ev::Inspector);
             let night = self.dark && self.set.web_dark;
             let turned = engine::NIGHT.replace(night) != night;
@@ -1119,14 +1104,14 @@ impl App {
     /// Remember the zoom of tab `i` for its site, and give it to other tabs of the same site.
     fn keep_zoom(&mut self, i: usize) {
         let t = &self.tabs[i];
-        let Some(z) = t.view.as_ref().map(|v| v.zoom_now()).filter(|_| t.page == Page::Web && t.burn.is_none() && t.url.starts_with("http")) else { return };
+        let Some(z) = t.view.as_ref().map(|v| v.zoom_now()).filter(|_| t.page == Page::Web && t.url.starts_with("http")) else { return };
         let host = host_of(&t.url).to_string();
         let old = if (z - 1.0).abs() < 0.004 { self.zooms.remove(&host) } else { self.zooms.insert(host.clone(), z) };
         if (old.unwrap_or(1.0) - z).abs() < 0.004 {
             return;
         }
         self.save_zooms();
-        for j in (0..self.tabs.len()).filter(|j| *j != i && self.tabs[*j].burn.is_none() && host_of(&self.tabs[*j].url) == host) {
+        for j in (0..self.tabs.len()).filter(|j| *j != i && host_of(&self.tabs[*j].url) == host) {
             self.fit_zoom(j);
         }
     }
@@ -1186,7 +1171,7 @@ impl App {
             title: if internal { String::new() } else if title.is_empty() { host_of(url).into() } else { title.into() },
             icon: self.logo(host_of(url)),
             view: None, creating: false, shown: false, err: None, loading: false, back: false, fwd: false,
-            audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, pinned: false, group: 0,
+            audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, pinned: false, group: 0,
             translated: false, translating: false, tidy: 0, zoom_due: false, tidied: None,
         });
         self.tabs.len() - 1
@@ -1243,7 +1228,7 @@ impl App {
         self.tabs[i].creating = true;
         self.tabs[i].loading = true;
         if let Some(env) = &self.env {
-            if let Err(e) = engine::create_view(env, self.hwnd, self.tabs[i].id, self.private || self.tabs[i].burn.is_some()) {
+            if let Err(e) = engine::create_view(env, self.hwnd, self.tabs[i].id, self.private) {
                 self.view_failed(i, &e);
             }
         } else if !self.env_creating {
@@ -1383,7 +1368,7 @@ impl App {
     /// The open site may show notifications: hear those of its background worker too.
     fn hear_notes(&self, i: usize) {
         let t = &self.tabs[i];
-        let ok = !self.set.no_notes && t.burn.is_none() && crate::note::origin(&t.url).is_some_and(|o| self.set.notes.iter().any(|n| n == o));
+        let ok = !self.set.no_notes && crate::note::origin(&t.url).is_some_and(|o| self.set.notes.iter().any(|n| n == o));
         if let (true, Some(v)) = (ok, &t.view) {
             v.hear_workers(t.id);
         }
@@ -1432,12 +1417,7 @@ impl App {
     }
 
     fn open_new(&mut self, url: &str) {
-        self.open_with(url, None);
-    }
-
-    fn open_with(&mut self, url: &str, burn: Option<Instant>) {
         let i = self.add_tab(url, "");
-        self.tabs[i].burn = burn;
         // Place it next to the active tab, like other browsers.
         let t = self.tabs.remove(i);
         let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
@@ -1450,7 +1430,7 @@ impl App {
         let Some(own) = self.index(from) else { return };
         let i = self.add_tab(url, "");
         let mut t = self.tabs.remove(i);
-        (t.burn, t.opener) = (self.tabs[own].burn, from);
+        t.opener = from;
         let mut at = own + 1;
         while self.tabs.get(at).is_some_and(|t| t.opener == from) {
             at += 1;
@@ -1495,7 +1475,7 @@ impl App {
         let url = p.info().map_or("madify://home", |x| x.1);
         if let Some(i) = self.tabs.iter().position(|t| t.page == p) {
             self.activate(i);
-        } else if self.cur().page == Page::Home && self.cur().view.is_none() && self.cur().burn.is_none() {
+        } else if self.cur().page == Page::Home && self.cur().view.is_none() {
             self.navigate(url);
         } else {
             self.open_new(url);
@@ -1522,7 +1502,7 @@ impl App {
         }
         self.dl_guard(Some(self.tabs[i].id));
         let t = self.tabs.remove(i);
-        if t.page == Page::Web && t.burn.is_none() {
+        if t.page == Page::Web {
             self.closed.push((t.url.clone(), t.title.clone()));
             if self.closed.len() > 25 {
                 self.closed.remove(0);
@@ -1551,7 +1531,7 @@ impl App {
             std::mem::take(&mut self.tabs).into_iter().partition(|t| t.id != cur && t.downloads == 0 && ids.contains(&t.id));
         self.tabs = kept;
         self.active = self.index(cur).unwrap_or(0);
-        self.closed.extend(gone.iter().filter(|t| t.page == Page::Web && t.burn.is_none()).map(|t| (t.url.clone(), t.title.clone())));
+        self.closed.extend(gone.iter().filter(|t| t.page == Page::Web).map(|t| (t.url.clone(), t.title.clone())));
         let extra = self.closed.len().saturating_sub(25);
         self.closed.drain(..extra);
     }
@@ -1653,12 +1633,10 @@ impl App {
             self.history_dirty =
                 !Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "riwayat.json", &self.history);
         }
-        // Ember tabs are never written to disk.
         let s = Session {
             tabs: self
                 .tabs
                 .iter()
-                .filter(|t| t.burn.is_none())
                 .map(|t| store::SavedTab {
                     url: t.page.info().map_or(t.url.clone(), |p| p.1.into()),
                     title: t.title.clone(),
@@ -1666,7 +1644,7 @@ impl App {
                     group: t.group,
                 })
                 .collect(),
-            active: self.tabs[..self.active].iter().filter(|t| t.burn.is_none()).count(),
+            active: self.tabs[..self.active].iter().count(),
             groups: self.groups.clone(),
         };
         let raw = serde_json::to_string(&s).unwrap_or_default();
@@ -1729,7 +1707,7 @@ impl App {
 
     fn visit(&mut self, i: usize) {
         let t = &self.tabs[i];
-        if self.private || t.burn.is_some() || !t.url.starts_with("http") {
+        if self.private || !t.url.starts_with("http") {
             return;
         }
         if self.history.last().is_some_and(|v| v.url == t.url) {
@@ -1788,8 +1766,7 @@ impl App {
             Ev::Title(id, t) => {
                 if let Some(i) = self.index(id) {
                     let url = self.tabs[i].url.clone();
-                    let burn = self.tabs[i].burn.is_some();
-                    if let Some(v) = self.history.iter_mut().rev().take(20).find(|v| !burn && v.url == url) {
+                    if let Some(v) = self.history.iter_mut().rev().take(20).find(|v| v.url == url) {
                         v.title = t.clone();
                         self.history_dirty = true;
                     }
@@ -1811,8 +1788,7 @@ impl App {
                     if moved || new_doc {
                         self.hear_notes(i);
                     }
-                    // Ember tabs keep whatever was set until they move to another site.
-                    if moved || new_doc && self.tabs[i].burn.is_none() {
+                    if moved || new_doc {
                         self.tabs[i].zoom_due = new_doc;
                         self.fit_zoom(i);
                     }
@@ -1904,10 +1880,8 @@ impl App {
                     self.page_full = on;
                 }
             }
-            Ev::OpenTab(id, u) => {
-                // Links from an Ember tab stay in one, with the same time left.
-                let burn = self.index(id).and_then(|i| self.tabs[i].burn);
-                self.open_with(&u, burn);
+            Ev::OpenTab(_id, u) => {
+                self.open_new(&u);
             }
             Ev::OpenBack(id, u) => self.open_back(id, &u),
             Ev::Search(id, t) => {
@@ -1969,7 +1943,7 @@ impl App {
             }
             Ev::NoteAsk(id, ask, url, clicked) => {
                 let t = &self.tabs[self.active];
-                let private = t.burn.is_some() || self.private;
+                let private = self.private;
                 if let (true, false, false, Some(o)) = (t.id == id, private, self.set.no_notes, crate::note::origin(&url)) {
                     // A site that asks by itself, without a click, gets one question until Madify is closed.
                     let first = !self.note_asked.iter().any(|a| a == o);
@@ -1998,7 +1972,7 @@ impl App {
                 let _ = std::process::Command::new("explorer.exe").arg("ms-settings:notifications").spawn();
             }
             Ev::NoteForget(origin) => {
-                if let Some(v) = self.tabs.iter().find_map(|t| t.view.as_ref().filter(|_| t.burn.is_none())) {
+                if let Some(v) = self.tabs.iter().find_map(|t| t.view.as_ref()) {
                     v.forget_notes(&origin);
                 }
                 self.set.notes.retain(|o| *o != origin);
@@ -2059,8 +2033,7 @@ impl App {
                 if let Some(i) = self.index(id) {
                     let t = &self.tabs[i];
                     let u = t.page.info().map_or(t.url.clone(), |p| p.1.into());
-                    let burn = t.burn;
-                    self.open_with(&u, burn);
+                    self.open_new(&u);
                 }
             }
             Ev::Mute(id) => {
@@ -2183,11 +2156,6 @@ impl App {
                     self.save_all();
                 }
             }
-            Ev::Wallpaper(w) => {
-                self.set.wallpaper = w;
-                self.wall = None;
-                self.save_settings();
-            }
             Ev::PickedImage(p) => self.use_image(p),
             Ev::ClearHistory => {
                 self.history.clear();
@@ -2200,7 +2168,7 @@ impl App {
                 self.scroll = 0;
                 self.save_all();
             }
-            Ev::ClearData => match self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) {
+            Ev::ClearData => match self.tabs.iter().find_map(|t| t.view.as_ref()) {
                 Some(v) => {
                     v.clear_data();
                     self.modals.push(Modal::Msg(tr("Cookie, cache, dan data situs dihapus.").into()));
@@ -2496,7 +2464,7 @@ impl App {
             }
             Ev::MediaDl(item) => {
                 let t = &self.tabs[self.active];
-                let keep = !self.private && t.burn.is_none();
+                let keep = !self.private;
                 match &t.view {
                     Some(v) => {
                         let url = item.url.clone();
@@ -2659,9 +2627,7 @@ impl App {
                 self.peek = want;
             }
             Ev::Key(k) => match VIRTUAL_KEY(k) {
-                VK_RIGHT if lang::rtl() => self.intro_go(1),
-                VK_RETURN | VK_RIGHT => self.intro_go(0),
-                VK_LEFT => self.intro_go(!lang::rtl() as _),
+                VK_RIGHT | VK_RETURN | VK_LEFT => {}
                 _ => paint = false,
             },
             Ev::Anim => {
@@ -2690,13 +2656,6 @@ impl App {
                 self.scroll = 0;
                 self.open_page(Page::Settings);
             }
-            Ev::Refuel(id) => {
-                let end = self.fuse();
-                if let Some(i) = self.index(id) {
-                    self.tabs[i].burn = Some(end);
-                }
-            }
-            Ev::PickImage => self.modals.push(Modal::PickImage),
             Ev::ForceQuit => {
                 self.dl_guard(None);
                 self.save_all();
@@ -2774,10 +2733,6 @@ impl App {
         self.timers = want;
     }
 
-    fn fuse(&self) -> Instant {
-        Instant::now() + Duration::from_secs(self.set.burn_min * 60)
-    }
-
     fn view_ready(&mut self, id: u64, r: windows::core::Result<ICoreWebView2Controller>) {
         let i = self.index(id);
         let ctl = match r {
@@ -2797,13 +2752,12 @@ impl App {
         match View::new(ctl, env, id) {
             Ok(mut v) => {
                 let web = self.web_rect();
-                crate::inspeksi::watch(v.process());
                 v.download_dir(&self.set.downloads);
                 v.bounds(web);
                 v.show(false);
                 let t = &mut self.tabs[i];
                 v.mute(t.muted);
-                let normal = t.burn.is_none();
+                let normal = true;
                 let url = t.url.clone();
                 t.creating = false;
                 t.shown = false;
@@ -2845,11 +2799,6 @@ impl App {
                 if own.is_some() {
                     self.focus_url();
                 }
-            }
-            Cmd::Burn => {
-                let i = self.add_tab("madify://home", "");
-                self.tabs[i].burn = Some(self.fuse());
-                self.activate(i);
             }
             Cmd::CloseTab => self.close(self.active, false),
             Cmd::Reopen => {
@@ -3021,10 +2970,9 @@ impl App {
         dl::release_old();
         self.save_all();
         self.maybe_sync();
-        let mut changed = self.burn_out();
+        let mut changed = false;
         let need_mem = self.tool(ui::METER)
             || self.tabs[self.active].page == Page::Settings
-            || (self.set.wallpaper == "tema:0" && self.set.live_wall)
             || self.doused.is_some()
             || self.set.mem_limit > 0;
         if !self.minimized && need_mem {
@@ -3093,17 +3041,6 @@ impl App {
             changed = true;
         }
         changed
-    }
-
-    /// Close Ember tabs whose time is up. A tab that is downloading waits for its download to finish.
-    fn burn_out(&mut self) -> bool {
-        while let Some(i) = self.tabs.iter().position(|t| t.downloads == 0 && t.burn.is_some_and(|b| b <= Instant::now())) {
-            if self.tabs.len() == 1 {
-                self.add_tab("madify://home", "");
-            }
-            self.close(i, true);
-        }
-        self.tabs.iter().any(|t| t.burn.is_some()) && !self.minimized
     }
 
     pub(super) fn client_w(&self) -> i32 {
@@ -3656,7 +3593,6 @@ impl App {
             Hit::Translate => self.modals.push(Modal::TranslateMenu),
             Hit::Media => self.command(Cmd::Media),
             Hit::Menu => self.modals.push(Modal::MainMenu),
-            Hit::Wall => self.modals.push(Modal::WallMenu),
             Hit::ClearHistory => self.modals.push(Modal::ConfirmClearHistory),
             Hit::AddMark => self.open_add_mark(),
             Hit::Group(g) => self.handle(Ev::Collapse(g)),
@@ -3671,7 +3607,6 @@ impl App {
                 let _ = ShowWindow(self.hwnd, how);
             },
             Hit::Meter => self.modals.push(Modal::Meter),
-            Hit::Burn => self.command(Cmd::Burn),
             Hit::Shield => self.handle(Ev::Section(ui::PRIVACY)),
             Hit::Nav(i) => {
                 self.section = i;
@@ -3685,7 +3620,6 @@ impl App {
             Hit::PickDns => self.handle(Ev::Section(ui::DNS_SEC)),
             Hit::Dl(i, what) => self.dl_act(i, what),
             Hit::Ext(i, what) => self.ext_act(i, what),
-            Hit::Intro(how) => self.intro_go(how),
             Hit::Login => self.login(),
             Hit::Logout => {
                 self.login = None;

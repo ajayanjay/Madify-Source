@@ -285,11 +285,6 @@ impl Canvas {
         Self::with_mode(dc, InterpolationModeBilinear)
     }
 
-    /// High quality canvas for images that are cached once (wallpaper, thumbnails).
-    pub fn hq(dc: HDC) -> Self {
-        Self::with_mode(dc, InterpolationModeHighQualityBicubic)
-    }
-
     fn solid_brush(&self, argb: u32) -> *mut GpSolidFill {
         let mut b = self.solid.get();
         unsafe {
@@ -311,15 +306,6 @@ impl Canvas {
         }
     }
 
-    /// A translucent layer of color over an area.
-    pub fn shade(&self, r: &RECT, argb: u32) {
-        let r = &self.at(r);
-        unsafe {
-            let b = self.solid_brush(argb);
-            GdipFillRectangleI(self.g, b as _, r.left, r.top, r.right - r.left, r.bottom - r.top);
-        }
-    }
-
     /// Rounded rectangle; color 0xAARRGGBB.
     pub fn round(&self, r: &RECT, radius: i32, argb: u32) {
         self.round2(r, radius, argb, argb);
@@ -338,8 +324,6 @@ impl Canvas {
         }
     }
 
-    pub fn volcano(&self, _r: &RECT, _argb: u32, _lava: u32) {}
-
     /// Rounded outline `t` thick, drawn inside `r`.
     pub fn ring(&self, r: &RECT, radius: i32, t: i32, argb: u32, argb2: u32) {
         let r = &self.at(r);
@@ -349,8 +333,6 @@ impl Canvas {
             add_round(p, &inner, radius - t);
         });
     }
-
-    pub fn corners(&self, _r: &RECT, _radius: i32, _argb: u32) {}
 
     /// `r` is already the real position; only the gradient direction is still mirrored here.
     fn shape(&self, r: &RECT, argb: u32, argb2: u32, build: impl FnOnce(*mut GpPath)) {
@@ -393,8 +375,6 @@ impl Canvas {
         }
     }
 
-    pub fn logo(&self, _x: i32, _y: i32, _size: i32) {}
-
     pub fn image(&self, img: &Image, r: &RECT) {
         let r = &self.at(r);
         unsafe {
@@ -404,14 +384,6 @@ impl Canvas {
 
     pub fn image_round(&self, img: &Image, r: &RECT, _radius: i32) {
         self.image(img, r);
-    }
-
-    /// The image fills the area without changing its aspect ratio (like "cover").
-    pub fn cover(&self, img: &Image, w: i32, h: i32) {
-        let (iw, ih) = img.size();
-        let k = (w as f64 / iw as f64).max(h as f64 / ih as f64);
-        let (dw, dh) = ((iw as f64 * k).ceil() as i32, (ih as f64 * k).ceil() as i32);
-        self.image(img, &rect((w - dw) / 2, (h - dh) / 2, dw, dh));
     }
 
     pub fn text(&self, s: &str, r: &RECT, font: &Font, rgb: u32, align: DRAW_TEXT_FORMAT) {

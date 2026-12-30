@@ -14,7 +14,7 @@ pub struct Dl {
     op: Option<ICoreWebView2DownloadOperation>,
     /// Set instead of `op` when Madify downloads the file itself (media).
     job: Option<std::sync::Arc<crate::media::Job>>,
-    /// Written to the download list on disk (not for private windows and Ember tabs).
+    /// Written to the download list on disk (not for private windows).
     keep: bool,
     path: PathBuf,
     host: String,
@@ -230,7 +230,8 @@ impl App {
 
     pub(super) fn dl_new(&mut self, tab: u64, op: ICoreWebView2DownloadOperation) {
         let i = self.index(tab);
-        let keep = !self.private && i.is_none_or(|i| self.tabs[i].burn.is_none());
+        let _ = i;
+        let keep = !self.private;
         let mut d = Dl {
             tab,
             host: host_of(&engine::dl_url(&op)).into(), op: Some(op), job: None, keep, path: PathBuf::new(), got: 0, total: 0, state: State::Run,
@@ -292,7 +293,7 @@ impl App {
                 d.job = None;
             }
             changed |= was != (d.state == State::Done);
-            // Private windows and Ember tabs leave no file names in the notification center.
+            // Private windows leave no file names in the notification center.
             if d.keep && before != d.state {
                 let name = d.path.file_name().unwrap_or_default().to_string_lossy().to_string();
                 match d.state {
