@@ -108,12 +108,13 @@ pub(super) const TOOLS: [(&str, &str); 12] = [
     ("\u{E71B}", "Salin alamat"), ("\u{E714}", "Unduh media"),
 ];
 /// Parts of the start page that can be hidden. `Settings::home` depends on this order, so do not change it.
-const HOMES: [(&str, &str); 5] = [("\u{E823}", "Jam"), ("\u{E916}", "Format 12 jam"), ("\u{E77B}", "Tanggal"), ("\u{E734}", "Bookmark"), ("\u{E700}", "Tombol di bawah")];
+const HOMES: [(&str, &str); 6] = [("\u{E823}", "Jam"), ("\u{E916}", "Format 12 jam"), ("\u{E77B}", "Tanggal"), ("\u{E734}", "Bookmark"), ("\u{E700}", "Tombol di bawah"), ("\u{E721}", "Kolom pencarian")];
 const CLOCK: usize = 0;
 const HALF: usize = 1;
 const HELLO: usize = 2;
 const TILES: usize = 3;
 const CHIPS: usize = 4;
+const SEARCH: usize = 5;
 const FORWARD: usize = 0;
 const RELOAD: usize = 1;
 const HOME: usize = 2;
@@ -1217,23 +1218,28 @@ impl App {
             }
         }
         // The time left in an Ember tab is always visible.
-        if self.part(HELLO) || burn.is_some() {
+        if burn.is_some() {
             shadow(&line, rect(0, y + s(112), w, s(26)), &self.fonts.bold);
         }
 
-        let bw = s(600).min(w - s(40));
-        let b = rect((w - bw) / 2, y + s(164), bw, s(56));
-        let v = self.glow(Hit::Omni);
-        let al = |lo: f32, hi: f32| ((lo + (hi - lo) * v) as u32) << 24;
-        c.round2(&inset(&b, -s(6)), s(34), al(0.0, 70.0) | ga & 0xffffff, al(0.0, 70.0) | gb & 0xffffff);
-        let line = (dpi * 3 / 192).max(1);
-        c.round2(&inset(&b, -line), s(28) + line, op(ga), op(gb));
-        c.round(&b, s(28), if plain { op(k.field) } else { 0xff241c2a });
-        c.logo(b.left + s(17), b.top + s(14), s(27));
-        c.text(tr("Cari di web atau ketik alamat"), &rect(b.left + s(58), b.top, bw - s(120), s(56)), &self.fonts.bold, lerp(if plain { k.dim } else { 0xb9b1c8 }, ink, v), LEFT);
-        let go = rect(b.right - s(48), b.top + s(8), s(40), s(40));
-        c.text("\u{E721}", &go, &self.fonts.icon, ink, CENTER);
-        self.hits.push((b, Hit::Omni));
+        let tiles_top = if self.part(SEARCH) {
+            let bw = s(600).min(w - s(40));
+            let b = rect((w - bw) / 2, y + s(164), bw, s(56));
+            let v = self.glow(Hit::Omni);
+            let al = |lo: f32, hi: f32| ((lo + (hi - lo) * v) as u32) << 24;
+            c.round2(&inset(&b, -s(6)), s(34), al(0.0, 70.0) | ga & 0xffffff, al(0.0, 70.0) | gb & 0xffffff);
+            let line = (dpi * 3 / 192).max(1);
+            c.round2(&inset(&b, -line), s(28) + line, op(ga), op(gb));
+            c.round(&b, s(28), if plain { op(k.field) } else { 0xff241c2a });
+            c.logo(b.left + s(17), b.top + s(14), s(27));
+            c.text(tr("Cari di web atau ketik alamat"), &rect(b.left + s(58), b.top, bw - s(120), s(56)), &self.fonts.bold, lerp(if plain { k.dim } else { 0xb9b1c8 }, ink, v), LEFT);
+            let go = rect(b.right - s(48), b.top + s(8), s(40), s(40));
+            c.text("\u{E721}", &go, &self.fonts.icon, ink, CENTER);
+            self.hits.push((b, Hit::Omni));
+            b.bottom + s(28)
+        } else {
+            y + s(164)
+        };
 
         let tiles = entries(&self.marks, "");
         let n = if self.part(TILES) { tiles.len().min(12) } else { 0 };
@@ -1242,7 +1248,7 @@ impl App {
             let row = i / per;
             let cols = per.min(n - row * per) as i32;
             let x = (w - cols * s(108)) / 2 + (i % per) as i32 * s(108);
-            let r = rect(x + s(4), b.bottom + s(28) + row as i32 * s(108), s(100), s(100));
+            let r = rect(x + s(4), tiles_top + row as i32 * s(108), s(100), s(100));
             if r.bottom > top + h {
                 break;
             }
@@ -1529,7 +1535,7 @@ impl App {
                 self.set_toggle(c, f, "Tampilan ringkas", "Bar tab dan toolbar lebih pendek, halaman lebih luas", 10);
                 self.set_toggle(c, f, "Gelapkan situs", "Situs tanpa mode gelap ikut gelap selama Madify memakai warna gelap", 15);
                 self.set_button(c, f, "Tombol toolbar", "Pilih tombol yang tampil, atau klik kanan di toolbar", "Atur", 11, false);
-                self.set_button(c, f, "Halaman awal", "Pilih yang tampil: tanggal, bookmark, dan tombol", "Atur", 12, false);
+                self.set_button(c, f, "Halaman awal", "Pilih yang tampil: kolom pencarian, bookmark, dan tombol", "Atur", 12, false);
                 self.set_toggle(c, f, "Bar bookmark", "Deretan bookmark di bawah kotak alamat", 1);
                 if self.set.bookmark_bar {
                     self.set_toggle(c, f, "Bar bookmark hanya di tab baru", "Disembunyikan saat membuka situs", 8);
@@ -2625,7 +2631,7 @@ impl App {
                 }
                 Modal::HomeMenu => {
                     let mut v = vec![item("", "Yang tampil di halaman awal", "", None)];
-                    v.extend(HOMES.iter().enumerate().filter(|(i, _)| *i != CLOCK && *i != HALF).map(|(i, t)| Item { on: self.part(i), ..item(t.0, t.1, "", Some(Ev::HomePart(i as u8))) }));
+                    v.extend(HOMES.iter().enumerate().filter(|(i, _)| *i != CLOCK && *i != HALF && *i != HELLO).map(|(i, t)| Item { on: self.part(i), ..item(t.0, t.1, "", Some(Ev::HomePart(i as u8))) }));
                     v.push(sep());
                     v.push(item("\u{E7A7}", "Kembalikan bawaan", "", Some(Ev::HomePart(TOOL_RESET))));
                     self.open_menu(v, 290, 15, None);

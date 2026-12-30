@@ -103,7 +103,7 @@ pub struct Settings {
 pub const TOOLS_DEFAULT: u32 = 0x7f;
 
 /// Every part of the start page except the 12-hour clock.
-pub const HOME_DEFAULT: u32 = 0b11101;
+pub const HOME_DEFAULT: u32 = 0b111000;
 
 impl Default for Settings {
     fn default() -> Self {
