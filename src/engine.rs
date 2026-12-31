@@ -29,6 +29,26 @@ thread_local! {
     static TR_CFG: std::cell::RefCell<(String, bool)> = const { std::cell::RefCell::new((String::new(), false)) };
     static DNS_ON: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     pub static BLOCK_COUNT: Cell<u64> = const { Cell::new(0) };
+    /// Sites that the user opens in spite of a certificate that is not valid.
+    static CERTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub fn set_certs(list: &[String]) {
+    CERTS.with(|c| *c.borrow_mut() = list.to_vec());
+}
+
+pub fn allow_cert(host: &str) {
+    CERTS.with(|c| c.borrow_mut().push(host.into()));
+}
+
+/// This site is open without a valid certificate, by the user's choice.
+pub fn cert_ignored(url: &str) -> bool {
+    CERTS.with(|c| c.borrow().iter().any(|h| h == host_of(url)))
+}
+
+/// Ads are blocked on this page.
+fn guarded(page: &str) -> bool {
+    ADBLOCK.get() && crate::blocker::on_page(page)
 }
 
 pub fn set_translate_cfg(lang: &str, quick: bool) {
@@ -37,6 +57,38 @@ pub fn set_translate_cfg(lang: &str, quick: bool) {
 
 /// Tab number of an extension's small window, which is not a tab.
 pub const POP_ID: u64 = u64::MAX;
+/// The word at the cursor in a text box, and with `true` it is selected as well. Empty in boxes that are not for
+/// prose, such as passwords, and in frames of other sites.
+const WORD_JS: &str = r"(pick => {
+  let d = document, e = d.activeElement;
+  for (let i = 0; e && i < 20; i++) {
+    let n = e.shadowRoot?.activeElement;
+    try { if (!n && e.contentDocument) { d = e.contentDocument; n = d.activeElement; } } catch {}
+    if (!n) break;
+    e = n;
+  }
+  if (!e || e.spellcheck === false) return '';
+  const cut = (t, a, b) => {
+    const L = /[\p{L}\p{M}'’-]/u;
+    while (a > 0 && L.test(t[a - 1])) a--;
+    while (b < t.length && L.test(t[b])) b++;
+    return [a, b];
+  };
+  if (e.tagName === 'TEXTAREA' || e.tagName === 'INPUT' && /^(text|search)$/.test(e.type)) {
+    const [a, b] = cut(e.value, e.selectionStart, e.selectionEnd);
+    if (pick) e.setSelectionRange(a, b);
+    return e.value.slice(a, Math.min(b, a + 60));
+  }
+  const s = e.isContentEditable && d.getSelection();
+  if (!s || !s.rangeCount) return '';
+  const r = s.getRangeAt(0), n = r.startContainer;
+  if (n !== r.endContainer || n.nodeType !== 3) return '';
+  const [a, b] = cut(n.data, r.startOffset, r.endOffset);
+  if (pick) s.setBaseAndExtent(n, a, n, b);
+  return n.data.slice(a, Math.min(b, a + 60));
+})";
+/// The extension panel beside the page. Ids from here on are not tabs.
+pub const SIDE_ID: u64 = u64::MAX - 1;
 
 pub type Env = ICoreWebView2Environment;
 type Res<T> = windows::core::Result<T>;
@@ -107,6 +159,9 @@ pub fn dns_active() -> String {
     DNS_ON.with(|d| d.borrow().clone())
 }
 
+/// The user may open a site with this problem anyway.
+pub const BAD_CERT: &str = "Sertifikatnya bermasalah, jadi Madify tidak membukanya";
+
 /// Title and explanation for a page that could not be opened. None when the navigation was merely canceled (for
 /// example because it became a download) or the site sent its own error page.
 pub fn why_failed(code: i32) -> Option<(&'static str, &'static str)> {
@@ -114,10 +169,10 @@ pub fn why_failed(code: i32) -> Option<(&'static str, &'static str)> {
         COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => Some(("Alamat ini tidak ditemukan", "Periksa ejaannya, koneksi internet, atau pilihan DNS")),
         COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT => Some(("Situs ini terlalu lama menjawab", "Coba lagi sebentar lagi")),
         COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
-        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
-        | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS
-        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
-        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => Some(("Koneksi ke situs ini tidak aman", "Sertifikatnya bermasalah, jadi Madify tidak membukanya")),
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => Some(("Koneksi ke situs ini tidak aman", BAD_CERT)),
+        COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED => {
+            Some(("Koneksi ke situs ini tidak aman", "Sertifikatnya sudah dicabut atau ditolak"))
+        }
         COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE
         | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET
         | COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED
@@ -140,7 +195,7 @@ pub fn create_env(dir: &Path, dns: &str, grab: &str, lean: bool, soft: bool) -> 
         // BackForwardCache: Back/Forward shows a page still intact in memory, without reloading. Limited to two
         // pages per tab for three minutes to keep RAM use low.
         // mse-*: at most 60 MB of already played video is kept, instead of 150 MB.
-        let mut args = "--process-per-site --mse-video-buffer-size-limit-mb=60 --mse-audio-buffer-size-limit-mb=6 --disable-features=msWebOOUI,msPdfOOUI --enable-features=CalculateNativeWinOcclusion,BackForwardCache,BackForwardCacheSize:cache_size/2/foreground_cache_size/2,BackForwardCacheTimeToLiveControl:time_to_live_seconds/180".to_string();
+        let mut args = "--process-per-site --mse-video-buffer-size-limit-mb=60 --mse-audio-buffer-size-limit-mb=6 --disable-features=msWebOOUI,msPdfOOUI,FedCm --enable-features=CalculateNativeWinOcclusion,BackForwardCache,BackForwardCacheSize:cache_size/2/foreground_cache_size/2,BackForwardCacheTimeToLiveControl:time_to_live_seconds/180".to_string();
         if let Ok(extra) = std::env::var("MADIFY_ARGS") {
             args = extra; // for comparing engine settings
         }
@@ -367,6 +422,10 @@ pub struct PageMenu {
     pub at: windows::Win32::Foundation::POINT,
     pub link: String,
     pub text: String,
+    /// Address of the picture that was clicked.
+    pub image: String,
+    /// The word at the cursor when the click was in a text box.
+    pub word: String,
 }
 
 unsafe fn page_items(all: &ICoreWebView2ContextMenuItemCollection) -> Res<Vec<PageItem>> {
@@ -499,6 +558,9 @@ pub struct View {
     still: Slot,
     /// Site whose pages are dark on their own, so they are not darkened again. Empty: none.
     unlit: Slot,
+    /// The same as `still`, for the ad cleanup and for the parts of a page that are never darkened.
+    clean: Slot,
+    glare: Slot,
     /// The next navigation was asked for by Madify itself: the address box, a bookmark, a new tab.
     ours: std::rc::Rc<Cell<bool>>,
 }
@@ -514,10 +576,10 @@ fn darken(web: &ICoreWebView2, on: bool) {
 /// Private windows are left out: their blocked requests are counted one by one.
 fn tally(web: &ICoreWebView2) {
     let private = web.cast::<ICoreWebView2_13>().and_then(|w| unsafe { w.Profile() }).is_ok_and(|p| flag(|b| unsafe { p.IsInPrivateModeEnabled(b) }));
-    if !ADBLOCK.get() || private {
+    let page = read(|p| unsafe { web.Source(p) });
+    if !guarded(&page) || private {
         return;
     }
-    let page = read(|p| unsafe { web.Source(p) });
     let js = "performance.getEntriesByType('resource').map(e=>e.name.split('/')[2]||'').filter(h=>h&&h!==location.host).join(' ')";
     let ask = serde_json::json!({ "expression": js, "returnByValue": true });
     devtools(web, "", "Runtime.evaluate", ask, move |r| {
@@ -562,14 +624,14 @@ impl Drop for View {
 impl View {
     pub fn new(ctl: ICoreWebView2Controller, env: &Env, id: u64) -> Res<Self> {
         let web = unsafe { ctl.CoreWebView2()? };
-        let v = Self { ctl, web, suspended: false, armed: Default::default(), workers: Default::default(), frames: Default::default(), quick: Default::default(), still: Default::default(), unlit: Default::default(), ours: Default::default() };
+        let v = Self { ctl, web, suspended: false, armed: Default::default(), workers: Default::default(), frames: Default::default(), quick: Default::default(), still: Default::default(), unlit: Default::default(), clean: Default::default(), glare: Default::default(), ours: Default::default() };
         v.hook(env, id)?;
         let _ = v.identity();
-        if id != POP_ID && TR_CFG.with(|c| c.borrow().1) {
+        if id < SIDE_ID && TR_CFG.with(|c| c.borrow().1) {
             v.quick_script();
         }
         v.scheme();
-        if id != POP_ID && NIGHT.get() {
+        if id < SIDE_ID && NIGHT.get() {
             v.night();
         }
         v.paper(LOOK.get().1);
@@ -613,7 +675,7 @@ impl View {
                         trusted.set(ours.replace(false) || kind != COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT);
                     }
                     // A page that sends the tab to an ad: the tab stays where it is.
-                    if ADBLOCK.get() && !trusted.get() && id != POP_ID {
+                    if ADBLOCK.get() && !trusted.get() && id < SIDE_ID && guarded(&read(|p| w.Source(p))) {
                         let (to, from, asked) = (read(|p| a.Uri(p)), read(|p| w.Source(p)), flag(|p| a.IsUserInitiated(p)));
                         let away = crate::blocker::base(host_of(&to)) != crate::blocker::base(host_of(&from));
                         if shady.get() && !asked && away && from.starts_with("http") || crate::blocker::is_ad_page(&to, &from, asked) {
@@ -635,7 +697,7 @@ impl View {
                         flag(|p| a.IsSuccess(p))
                     });
                     post(Ev::Loaded(id, ok, code.0));
-                    if let (Some(w), true) = (w, ok && id != POP_ID) {
+                    if let (Some(w), true) = (w, ok && id < SIDE_ID) {
                         tally(&w);
                         judge(&w, &unlit);
                     }
@@ -656,7 +718,7 @@ impl View {
                     if let Ok(a3) = a.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
                         a3.SetSavesInProfile(false)?;
                     }
-                    if id != POP_ID {
+                    if id < SIDE_ID {
                         let ask = NoteAsk { hold: a.GetDeferral()?, args: a.clone() };
                         post(Ev::NoteAsk(id, ask, read(|p| a.Uri(p)).into(), flag(|p| a.IsUserInitiated(p))));
                     }
@@ -699,7 +761,7 @@ impl View {
                 &ContentLoadingEventHandler::create(Box::new(move |w, _| {
                     clean.set(false);
                     let Some(w) = w else { return Ok(()) };
-                    if ADBLOCK.get() && id != POP_ID {
+                    if ADBLOCK.get() && id < SIDE_ID {
                         if let Some(js) = crate::blocker::hide_script(&read(|p| w.Source(p))) {
                             let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
                             let _ = w.ExecuteScript(&HSTRING::from(js), &done);
@@ -751,7 +813,9 @@ impl View {
                         return a.SetHandled(true); // pop-up without a click: block
                     }
                     if let (Some(w), true) = (w, ADBLOCK.get()) {
-                        if crate::blocker::is_ad_page(&read(|p| a.Uri(p)), &read(|p| w.Source(p)), true) {
+                        let (to, from) = (read(|p| a.Uri(p)), read(|p| w.Source(p)));
+                        let away = crate::blocker::base(host_of(&to)) != crate::blocker::base(host_of(&from));
+                        if guarded(&from) && (crate::blocker::is_ad_page(&to, &from, true) || away && is_blocked(&to)) {
                             BLOCK_COUNT.set(BLOCK_COUNT.get() + 1);
                             return a.SetHandled(true);
                         }
@@ -763,25 +827,40 @@ impl View {
                     }
                     a.SetHandled(true)?;
                     let u = read(|p| a.Uri(p));
-                    let back = id != POP_ID && behind.get().is_some_and(|t| t.elapsed().as_secs() < 5);
+                    let back = id < SIDE_ID && behind.get().is_some_and(|t| t.elapsed().as_secs() < 5);
                     post(if back { Ev::OpenBack(id, u.into()) } else { Ev::OpenTab(id, u) });
                     Ok(())
                 })),
                 t,
             )?;
-            if let (Ok(w11), true) = (web.cast::<ICoreWebView2_11>(), id != POP_ID) {
+            if let (Ok(w11), true) = (web.cast::<ICoreWebView2_11>(), id < SIDE_ID) {
                 w11.add_ContextMenuRequested(
-                    &ContextMenuRequestedEventHandler::create(Box::new(move |_, a| {
+                    &ContextMenuRequestedEventHandler::create(Box::new(move |w, a| {
                         let Some(a) = a else { return Ok(()) };
                         let (on, items) = (a.ContextMenuTarget()?, page_items(&a.MenuItems()?)?);
                         let text: String = if flag(|p| on.HasSelection(p)) { read(|p| on.SelectionText(p)).into() } else { String::new() };
                         let link: String = if flag(|p| on.HasLinkUri(p)) { read(|p| on.LinkUri(p)).into() } else { String::new() };
+                        // Audio and video have an address too, but no entry for copying an image. HasSourceUri can say
+                        // no while the address is there.
+                        let image: String = if items.iter().any(|i| i.name == "copyImage") { read(|p| on.SourceUri(p)).into() } else { String::new() };
+                        let edit = flag(|p| on.IsEditable(p));
                         let mut at = windows::Win32::Foundation::POINT::default();
                         a.Location(&mut at)?;
                         // Madify draws the menu itself; the engine waits for the answer.
                         let ask = std::rc::Rc::new(PageAsk { hold: a.GetDeferral()?, args: a.clone() });
                         a.SetHandled(true)?;
-                        post(Ev::PageMenu(id, PageMenu { ask, items, at, link, text: text.split_whitespace().collect::<Vec<_>>().join(" ") }));
+                        let mut menu = PageMenu { ask, items, at, link, text: text.split_whitespace().collect::<Vec<_>>().join(" "), image, word: String::new() };
+                        match w.filter(|_| edit) {
+                            // The menu waits for the word under the cursor, for its spelling.
+                            Some(w) => {
+                                let js = serde_json::json!({ "expression": format!("{WORD_JS}(false)"), "returnByValue": true });
+                                devtools(&w, "", "Runtime.evaluate", js, move |r| {
+                                    menu.word = r.as_ref().and_then(|r| r["result"]["value"].as_str()).unwrap_or_default().into();
+                                    post(Ev::PageMenu(id, menu));
+                                });
+                            }
+                            None => post(Ev::PageMenu(id, menu)),
+                        }
                         Ok(())
                     })),
                     t,
@@ -807,7 +886,7 @@ impl View {
                         if first.replace(false) {
                             post(Ev::Dom(id));
                         }
-                        if let (Some(w), true) = (w, id != POP_ID) {
+                        if let (Some(w), true) = (w, id < SIDE_ID) {
                             judge(&w, &unlit);
                         }
                         Ok(())
@@ -850,6 +929,20 @@ impl View {
                     t,
                 )?;
             }
+            if let Ok(w14) = web.cast::<ICoreWebView2_14>() {
+                w14.add_ServerCertificateErrorDetected(
+                    &ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, a| {
+                        let Some(a) = a else { return Ok(()) };
+                        let mut why = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                        a.ErrorStatus(&mut why)?;
+                        if why != COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED && cert_ignored(&read(|p| a.RequestUri(p))) {
+                            a.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW)?;
+                        }
+                        Ok(())
+                    })),
+                    t,
+                )?;
+            }
             if let Ok(w15) = web.cast::<ICoreWebView2_15>() {
                 w15.add_FaviconChanged(
                     &FaviconChangedEventHandler::create(Box::new(move |w, _| {
@@ -884,7 +977,7 @@ impl View {
             for p in AD_SCRIPTS {
                 watch(PCWSTR(HSTRING::from(p.replace('#', &"?".repeat(32))).as_ptr()), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT)?;
             }
-            if id != POP_ID {
+            if id < SIDE_ID {
                 // For the media menu: what `<video>` and `<audio>` load, and playlists loaded by scripts.
                 watch(windows::core::w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA)?;
                 watch(windows::core::w!("*.m3u8*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
@@ -923,7 +1016,7 @@ impl View {
                     }
                     let page = w.as_ref().map(|w| read(|p| w.Source(p))).unwrap_or_default();
                     let script = ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT;
-                    if ADBLOCK.get()
+                    if guarded(&page)
                         && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
                         && (is_blocked(&url) || script && is_ad_script(&url, &page) || private && crate::blocker::is_ad_request(&url, &page))
                     {
@@ -941,7 +1034,7 @@ impl View {
                         return Ok(());
                     }
                     let media = ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA;
-                    if id != POP_ID && (media || url.contains(".m3u8")) {
+                    if id < SIDE_ID && (media || url.contains(".m3u8")) {
                         let heads = req.Headers()?;
                         let head = |name| read(|p| heads.GetHeader(name, p));
                         let mut from = head(windows::core::w!("Referer"));
@@ -957,7 +1050,7 @@ impl View {
                 })),
                 t,
             )?;
-            if id != POP_ID {
+            if id < SIDE_ID {
                 // Links inside a frame: its messages do not reach the page's own handler.
                 if let Ok(w4) = web.cast::<ICoreWebView2_4>() {
                     let (pressed, saving) = (pressed.clone(), saving.clone());
@@ -1094,13 +1187,7 @@ impl View {
                 let d6 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
                 self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(NOTE_JS), &d6)?;
             }
-            // Ad cleanup for YouTube and Spotify, part of the ad blocker.
-            if ADBLOCK.get() {
-                let d2 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
-                self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(ADCLEAN), &d2)?;
-                let d4 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
-                self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(WALL_JS), &d4)?;
-            }
+            self.clean_script();
             let meta = serde_json::json!({
                 "userAgent": ua,
                 "userAgentMetadata": {
@@ -1144,6 +1231,26 @@ impl View {
     /// Reinstall the quick translation script for the next pages, or remove it when turned off.
     fn quick_script(&self) {
         self.swap_script(&self.quick, TR_CFG.with(|c| c.borrow().1).then(Self::translate_js), || {});
+    }
+    /// The page side of the ad blocker, for the next pages.
+    pub fn clean_script(&self) {
+        self.swap_script(&self.clean, ADBLOCK.get().then(|| crate::blocker::guard(&format!("{ADCLEAN};{WALL_JS}"))), || {});
+    }
+    /// Put `text` in place of the word at the cursor. Typed, so that the page notices and it can be undone.
+    pub fn fix_word(&self, text: &str) {
+        let (web, text) = (self.web.clone(), serde_json::json!({ "text": text }));
+        let js = serde_json::json!({ "expression": format!("{WORD_JS}(true)"), "returnByValue": true });
+        devtools(&self.web, "", "Runtime.evaluate", js, move |r| {
+            if r.as_ref().and_then(|r| r["result"]["value"].as_str()).is_some_and(|w| !w.is_empty()) {
+                devtools(&web, "", "Input.insertText", text, |_| ());
+            }
+        });
+    }
+    /// Forget the sites opened in spite of their certificate; the ones still allowed are let through again.
+    pub fn forget_certs(&self) {
+        if let Ok(w) = self.web.cast::<ICoreWebView2_14>() {
+            let _ = unsafe { w.ClearServerCertificateErrorActions(&ClearServerCertificateErrorActionsCompletedHandler::create(Box::new(|_| Ok(())))) };
+        }
     }
     /// Hold back or release autoplay, starting with the next page.
     pub fn still_script(&self) {
@@ -1193,6 +1300,9 @@ impl View {
     pub fn night(&self) {
         darken(&self.web, NIGHT.get() && self.unlit.borrow().is_empty());
         judge(&self.web, &self.unlit);
+        if self.swap_script(&self.glare, NIGHT.get().then(|| GLARE_JS.to_string()), || {}) {
+            devtools(&self.web, "", "Runtime.evaluate", serde_json::json!({ "expression": GLARE_JS }), |_| ());
+        }
     }
     /// Destination folder for downloads. When the folder no longer exists, fall back to the usual one.
     pub fn download_dir(&self, dir: &str) {
@@ -1379,6 +1489,7 @@ impl View {
                 _ => {
                     let done = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |_, e| {
                         e.iter().for_each(set);
+                        post(Ev::BlockReady);
                         Ok(())
                     }));
                     unsafe { q.AddBrowserExtension(&HSTRING::from(dir.as_path()), &done)? };
@@ -1646,6 +1757,29 @@ impl View {
             }
         }
     }
+    /// Add one imported cookie to the engine's shared cookie store. False when it could not be added.
+    pub fn add_cookie(&self, c: &crate::cookies::Cookie) -> bool {
+        let Ok(cm) = self.web.cast::<ICoreWebView2_2>().and_then(|w| unsafe { w.CookieManager() }) else {
+            return false;
+        };
+        unsafe {
+            let Ok(ck) = cm.CreateCookie(&HSTRING::from(&c.name), &HSTRING::from(&c.value), &HSTRING::from(&c.host), &HSTRING::from(&c.path)) else {
+                return false;
+            };
+            if c.expires > 0.0 {
+                let _ = ck.SetExpires(c.expires);
+            }
+            let _ = ck.SetIsSecure(c.secure);
+            let _ = ck.SetIsHttpOnly(c.http_only);
+            let kind = match c.same_site {
+                0 => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
+                2 => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+                _ => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+            };
+            let _ = ck.SetSameSite(kind);
+            cm.AddOrUpdateCookie(&ck).is_ok()
+        }
+    }
     pub fn zoom_now(&self) -> f64 {
         let mut z = 1.0;
         let _ = unsafe { self.ctl.ZoomFactor(&mut z) };
@@ -1662,7 +1796,13 @@ impl View {
 }
 
 /// A playing video comes first, then the largest one. Frames from other sites are out of reach.
-/// Is the page dark on its own? Looks at the background behind points spread over the window. The colors read here
+/// Codes that a phone has to read, and video players, keep their own colors on a darkened page.
+const GLARE_JS: &str = r#"(()=>{try{const s=new CSSStyleSheet();
+s.replaceSync('.html5-video-player,[data-ref]:has(canvas),[class*="qrcode" i],[class*="qr-code" i],[class*="qr_code" i],[id*="qrcode" i],[id*="qr-code" i],[id*="qr_code" i],canvas[aria-label*="QR"],img[alt*="QR code" i],img[src*="qrcode" i],img[src*="qr-code" i]{color-scheme:only light!important}');
+const put=()=>{try{if(!document.adoptedStyleSheets.includes(s))document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]}catch(e){}};
+put();for(const n of ['DOMContentLoaded','load'])addEventListener(n,()=>{put();setTimeout(put,1500)})}catch(e){}})()"#;
+
+/// Is the page dark on its own? A picture behind a point is judged by the text on it. Looks at the background behind points spread over the window. The colors read here
 /// are the site's own, also while the page is being darkened.
 const DARK_JS: &str = r#"(()=>{const d=document,E=d.documentElement,C=e=>getComputedStyle(e),W=innerWidth,H=innerHeight;
 if(!d.body||!W||!H)return null;
@@ -1672,7 +1812,7 @@ for(let i=1;i<8;i++)for(let j=1;j<6;j++){let e=d.elementFromPoint(W*i/8,H*j/6),v
 if(e&&/^(IMG|VIDEO|CANVAS|IFRAME|svg)$/.test(e.tagName))continue;
 for(;e;e=e.parentElement){const s=C(e),m=s.backgroundColor.match(/^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?/);
 if(m&&(m[4]===undefined||+m[4]>.5)){v=.2126*m[1]+.7152*m[2]+.0722*m[3]<80;break}
-if(s.backgroundImage!=='none'){v=null;break}}
+if(s.backgroundImage!=='none'){const o=C(d.elementFromPoint(W*i/8,H*j/6)).color.match(/[\d.]+/g),t=o?.2126*o[0]+.7152*o[1]+.0722*o[2]:128;v=t>170?true:t<85?false:null;break}}
 if(v!==null){n++;if(v)k++}}
 return n>4?k/n>=.8:null})()"#;
 const READABLE_JS: &str = r#"(()=>{let n=0;for(const p of document.querySelectorAll('p,pre')){const l=(p.textContent||'').trim().length;if(l<140||p.closest('li')||!p.offsetHeight)continue;n+=Math.sqrt(l-140);if(n>20)return true;}return false;})()"#;
@@ -1718,7 +1858,12 @@ if(on){await on.exitPictureInPicture();return 'off'}
 const size=v=>v.clientWidth*v.clientHeight;
 const v=all.filter(v=>v.readyState>0).sort((a,b)=>(a.paused-b.paused)||size(b)-size(a))[0];
 if(!v)return 'none';v.disablePictureInPicture=false;
-try{await v.requestPictureInPicture();return 'on'}catch(e){return String(e)}})()"#;
+try{await v.requestPictureInPicture();
+// YouTube stops a preview once the cursor leaves it, so it is not told while the small window is open.
+if(v.closest('ytd-video-preview,#inline-preview-player')){
+const t=['mouseleave','mouseout','mouseover','mouseenter','mousemove','pointerleave','pointerout','pointerover','pointerenter','pointermove','scroll','blur'],f=e=>e.stopImmediatePropagation();
+t.forEach(n=>addEventListener(n,f,true));v.addEventListener('leavepictureinpicture',()=>t.forEach(n=>removeEventListener(n,f,true)),{once:true})}
+return 'on'}catch(e){return String(e)}})()"#;
 
 /// The page side of the ad blocker, Brave style: hide common ad units on EVERY site, and on YouTube remove video
 /// ads from the player API response (adPlacements/adSlots/playerAds) before the player reads it, then skip any ad
@@ -1727,8 +1872,8 @@ try{await v.requestPictureInPicture();return 'on'}catch(e){return String(e)}})()
 const ADCLEAN: &str = r#"(()=>{try{
 var h=location.hostname,yt=/(^|\.)youtube(-nocookie)?\.com$/.test(h),sp=/(^|\.)spotify\.com$/.test(h);
 if(yt){
- var scrub=function(o){if(!o||typeof o!=="object")return o;delete o.adPlacements;delete o.adSlots;delete o.playerAds;delete o.adBreakHeartbeatParams;if(o.playerResponse)scrub(o.playerResponse);return o;};
- var has=function(r){return r&&typeof r==="object"&&(r.adPlacements||r.adSlots||r.playerAds||r.playerResponse);};
+ var scrub=function(o){if(!o||typeof o!=="object")return o;delete o.adPlacements;delete o.adSlots;delete o.playerAds;delete o.adBreakHeartbeatParams;if(o.auxiliaryUi&&JSON.stringify(o.auxiliaryUi).indexOf("nforcementMessage")>0)delete o.auxiliaryUi;if(o.playerResponse)scrub(o.playerResponse);return o;};
+ var has=function(r){return r&&typeof r==="object"&&(r.adPlacements||r.adSlots||r.playerAds||r.auxiliaryUi||r.playerResponse);};
  try{var _y;Object.defineProperty(window,"ytInitialPlayerResponse",{configurable:true,get:function(){return _y;},set:function(v){try{scrub(v);}catch(e){}_y=v;}});}catch(e){}
  try{var JP=JSON.parse;JSON.parse=function(){var r=JP.apply(this,arguments);try{if(has(r))scrub(r);}catch(e){}return r;};}catch(e){}
  try{var RJ=Response.prototype.json;Response.prototype.json=function(){return RJ.apply(this,arguments).then(function(r){try{if(has(r))scrub(r);}catch(e){}return r;});};}catch(e){}
@@ -1748,6 +1893,8 @@ if(yt){
  var t=0,skip=function(){try{mount();var p=document.querySelector(".html5-video-player"),v=document.querySelector("video");
   if(p&&p.classList.contains("ad-showing")){if(v&&isFinite(v.duration)&&v.duration>0){try{v.currentTime=v.duration;v.muted=true;}catch(e){}}var b=document.querySelector(".ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button");if(b)b.click();if(!t)t=setInterval(skip,250);}
   else if(t){clearInterval(t);t=0;}
+  var m=document.querySelector("tp-yt-paper-dialog ytd-enforcement-message-view-model");
+  if(m){m.closest("tp-yt-paper-dialog").remove();document.querySelectorAll("tp-yt-iron-overlay-backdrop").forEach(function(e){e.remove();});if(v&&v.paused)v.play().catch(function(){});}
   var o=document.querySelector(".ytp-ad-overlay-close-button,.ytp-ad-overlay-close-container button");if(o)o.click();}catch(e){}};
  var watch=function(){var p=document.querySelector(".html5-video-player");if(!p||p.__madObs)return;p.__madObs=1;
   try{new MutationObserver(skip).observe(p,{attributes:true,attributeFilter:["class"]});}catch(e){}skip();};

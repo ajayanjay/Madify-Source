@@ -93,7 +93,20 @@
   if (!T?.query) return;
   const m = c.runtime.getManifest(), base = u => (u || '').split(/[?#]/)[0];
   const POP = m.action?.default_popup ? base(c.runtime.getURL(m.action.default_popup)) : '';
-  const ours = t => { const u = base(t.url || t.pendingUrl); return u !== '' && (u === POP || u === KLIK); };
+  const PANEL = m.side_panel?.default_path ? c.runtime.getURL(m.side_panel.default_path) : '';
+  // The panel page can be another one than in the manifest. Madify opens it with a mark, which is taken off again
+  // before the page sees it; the name of the window stays, also when the page moves on.
+  const MARK = '#madify-panel';
+  if (self.document && self.location.hash === MARK) {
+    self.name = MARK;
+    history.replaceState(null, '', self.location.pathname + self.location.search);
+  }
+  const side = !!self.document && self.name === MARK;
+  let panel = PANEL;
+  const ours = t => {
+    const full = t.url || t.pendingUrl || '', u = base(full);
+    return u !== '' && (u === POP || u === KLIK || u === base(PANEL) || u === base(panel) || full.endsWith(MARK) || side && u === base(self.location.href));
+  };
   const raw = {};
   for (const n of ['query', 'get', 'getCurrent', 'create', 'update', 'reload', 'goBack', 'goForward', 'captureVisibleTab']) raw[n] = T[n]?.bind(T);
   for (const n of ['get', 'getCurrent', 'getLastFocused', 'getAll', 'create']) raw['w' + n] = W?.[n]?.bind(W);
@@ -196,6 +209,39 @@
     return {};
   };
   put(T, 'create', async (o = {}) => { const { r, t } = await born(() => raw.create(o)); return r || norm(t, t); });
+
+  // WebView2 has no side panel. Madify shows one itself when a page with this mark is opened.
+  let auto = false;
+  const openPanel = async () => { if (panel) await raw.create({ url: panel + MARK }); };
+  if (m.side_panel || (m.permissions || []).includes('sidePanel')) {
+    const api = {
+      open: openPanel,
+      setOptions: async o => { if (typeof o?.path === 'string') panel = o.path ? c.runtime.getURL(o.path) : ''; },
+      getOptions: async () => ({ enabled: true, path: panel.replace(c.runtime.getURL(''), '') }),
+      setPanelBehavior: async o => { auto = !!o?.openPanelOnActionClick; },
+      getPanelBehavior: async () => ({ openPanelOnActionClick: auto }),
+    };
+    try {
+      if (!c.sidePanel) Object.defineProperty(c, 'sidePanel', { value: {}, configurable: true });
+      for (const n in api) {
+        const f = (...a) => {
+          const cb = typeof a[a.length - 1] === 'function' ? a.pop() : null;
+          const p = api[n](...a);
+          if (!cb) return p;
+          p.then(v => cb(v), () => cb());
+        };
+        Object.defineProperty(c.sidePanel, n, { value: f, configurable: true, writable: true });
+      }
+    } catch {}
+  }
+  if (!self.document) {
+    c.runtime.onMessage.addListener((x, from) => {
+      if (x?.madify !== 'klik' || base(from.url) !== KLIK) return;
+      const click = c.action?.onClicked;
+      if (panel && (auto || !click?.hasListeners?.())) { openPanel(); return; }
+      active().then(a => { if (a) click?.dispatch?.(norm(a, a)); });
+    });
+  }
   if (!W) return;
   const win = async (o, a) => {
     a = a || await active();
@@ -207,11 +253,4 @@
   put(W, 'getAll', async o => [await win(o)]);
   put(W, 'get', async (id, o) => { await raw.wget(id); return win(o); });
   put(W, 'create', async (o = {}) => { const { r, t } = await born(() => raw.wcreate(o)); return r || (t && { ...(await win(null, t)), tabs: [norm(t, t)] }); });
-
-  if (!self.document) {
-    c.runtime.onMessage.addListener((x, from) => {
-      if (x?.madify !== 'klik' || base(from.url) !== KLIK) return;
-      active().then(a => { if (a) c.action?.onClicked?.dispatch?.(norm(a, a)); });
-    });
-  }
 })();

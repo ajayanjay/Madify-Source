@@ -258,7 +258,7 @@ impl App {
     pub(super) fn dl_busy(&mut self, tab: Option<u64>) -> bool {
         self.dl_poll();
         let ours = |id: u64| tab.is_none_or(|t| t == id);
-        let open: i32 = self.tabs.iter().filter(|t| ours(t.id)).map(|t| t.downloads).sum();
+        let open: i32 = self.tabs.iter().chain(&self.parked).filter(|t| ours(t.id)).map(|t| t.downloads).sum();
         let media = tab.is_none() && self.dls.iter().any(|d| d.job.is_some());
         media || open > self.dls.iter().filter(|d| ours(d.tab) && d.settled()).count() as i32
     }
@@ -267,7 +267,7 @@ impl App {
     /// and deletes their files even though they are complete. While a file is held, it cannot be deleted.
     pub(super) fn dl_guard(&mut self, tab: Option<u64>) {
         use std::os::windows::fs::OpenOptionsExt;
-        let engine = self.tabs.iter().find_map(|t| t.view.as_ref()).map_or(0, |v| v.process());
+        let engine = self.tabs.iter().chain(&self.parked).find_map(|t| t.view.as_ref()).map_or(0, |v| v.process());
         for d in self.dls.iter().filter(|d| d.settled() && tab.is_none_or(|t| t == d.tab)) {
             let share = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0; // without permission to delete
             if let Ok(f) = std::fs::OpenOptions::new().read(true).share_mode(share).open(&d.path) {
@@ -382,7 +382,7 @@ impl App {
     /// Width of the download pill on the toolbar; 0 when this session has no downloads.
     pub(super) fn dl_pill_w(&self, w: i32) -> i32 {
         let show = self.dls.iter().any(|d| d.op.is_some() || d.job.is_some() || d.active > Duration::ZERO);
-        if show && w > self.s(700) { self.s(150) } else { 0 }
+        if show && w > self.b(700) { self.b(150) } else { 0 }
     }
 
     pub(super) fn paint_dl_pill(&mut self, c: &Canvas, r: RECT) {
