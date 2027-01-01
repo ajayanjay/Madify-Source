@@ -116,6 +116,10 @@ pub enum Ev {
     EnvReady(windows::core::Result<Env>),
     ViewReady(u64, windows::core::Result<ICoreWebView2Controller>),
     EngineDied,
+    /// Result of WebView2 TrySuspend for a tab.
+    Suspended(u64, bool),
+    /// A tab renderer process exited unexpectedly.
+    TabCrashed(u64),
     Title(u64, String),
     Source(u64, String, bool),
     Loading(u64),
@@ -1051,7 +1055,7 @@ impl App {
         }
     }
     fn sleepable(&self) -> usize {
-        self.tabs.iter().filter(|t| t.can_sleep(&self.set.awake)).count()
+        self.tabs.iter().enumerate().filter(|(i, t)| *i != self.active && t.can_sleep(&self.set.awake)).count()
     }
     /// What is on the tab bar at a point: 0 = not the tab bar, 1 = empty (for moving the window), 2 = the maximize
     /// button, 3 = another button.
@@ -1833,6 +1837,37 @@ impl App {
             }
             Ev::EnvReady(Err(e)) => self.env_failed(&e),
             Ev::ViewReady(id, r) => self.view_ready(id, r),
+            Ev::Suspended(id, ok) => {
+                if let Some(i) = self.index(id) {
+                    let still_bg = i != self.active || self.minimized;
+                    if let Some(v) = &mut self.tabs[i].view {
+                        if ok && still_bg {
+                            v.suspended = true;
+                            v.low_memory();
+                        } else if ok {
+                            v.resume();
+                        } else {
+                            v.suspended = false;
+                        }
+                    }
+                }
+            }
+            Ev::TabCrashed(id) => {
+                if let Some(i) = self.index(id) {
+                    let active = i == self.active && !self.minimized;
+                    let t = &mut self.tabs[i];
+                    t.loading = false;
+                    if active {
+                        if let Some(v) = &mut t.view {
+                            v.resume();
+                            v.reload();
+                        }
+                    } else {
+                        t.view = None;
+                        t.shown = false;
+                    }
+                }
+            }
             Ev::EngineDied => {
                 if self.env.take().is_some() {
                     self.parked.clear();
@@ -2806,9 +2841,10 @@ impl App {
             }
             Ev::Douse => {
                 let mut n = 0;
-                for t in self.tabs.iter_mut().filter(|t| t.can_sleep(&self.set.awake)) {
-                    if let Some(v) = &mut t.view {
-                        v.suspend();
+                let active = self.active;
+                for (_, t) in self.tabs.iter_mut().enumerate().filter(|(i, t)| *i != active && t.can_sleep(&self.set.awake)) {
+                    if let Some(v) = &t.view {
+                        v.suspend(t.id);
                         n += 1;
                     }
                 }
@@ -3129,8 +3165,8 @@ impl App {
     /// tabs that are pinned, audible, in PiP, downloading, or loading keep running.
     fn sleep_all_now(&mut self) {
         for t in self.tabs.iter_mut().filter(|t| t.can_sleep(&self.set.awake)) {
-            if let Some(v) = &mut t.view {
-                v.suspend();
+            if let Some(v) = &t.view {
+                v.suspend(t.id);
             }
         }
     }
@@ -3182,14 +3218,14 @@ impl App {
             }
         }
         for (i, t) in self.tabs.iter_mut().enumerate() {
-            if t.shown || t.pinned || t.audio || t.pip || t.downloads > 0 || t.loading || store::on_site(&self.set.awake, &t.url) {
+            if i == self.active || t.shown || t.pinned || t.audio || t.pip || t.downloads > 0 || t.loading || store::on_site(&self.set.awake, &t.url) {
                 t.seen = Instant::now();
                 continue;
             }
             let idle = t.seen.elapsed();
-            let Some(v) = &mut t.view else { continue };
+            let Some(v) = &t.view else { continue };
             if !v.suspended && idle >= sleep {
-                v.suspend();
+                v.suspend(t.id);
                 changed = true;
             }
             if self.set.discard_min > 0 && idle >= drop_after && i != self.active {

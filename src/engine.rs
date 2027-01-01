@@ -873,6 +873,8 @@ impl View {
                         a.ProcessFailedKind(&mut k)?;
                         if k == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
                             post(Ev::EngineDied);
+                        } else if k == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+                            post(Ev::TabCrashed(id));
                         }
                     }
                     Ok(())
@@ -1355,14 +1357,22 @@ impl View {
     pub fn show(&mut self, on: bool) {
         unsafe {
             if on && self.suspended {
-                if let Ok(w) = self.web.cast::<ICoreWebView2_3>() {
-                    let _ = w.Resume();
-                }
-                self.memory(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
-                self.suspended = false;
+                self.resume();
             }
             let _ = self.ctl.SetIsVisible(on);
         }
+    }
+    pub fn resume(&mut self) {
+        unsafe {
+            if let Ok(w) = self.web.cast::<ICoreWebView2_3>() {
+                let _ = w.Resume();
+            }
+            self.memory(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+            self.suspended = false;
+        }
+    }
+    pub fn low_memory(&self) {
+        unsafe { self.memory(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW) };
     }
     unsafe fn memory(&self, level: COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL) {
         if let Ok(w) = self.web.cast::<ICoreWebView2_19>() {
@@ -1370,13 +1380,15 @@ impl View {
         }
     }
     /// Freeze the page's scripts and timers, then ask the engine to release memory.
-    pub fn suspend(&mut self) {
+    pub fn suspend(&self, id: u64) {
         unsafe {
             if let Ok(w) = self.web.cast::<ICoreWebView2_3>() {
-                let h = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
-                self.suspended = w.TrySuspend(&h).is_ok();
+                let h = TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
+                    post(Ev::Suspended(id, hr.is_ok() && ok));
+                    Ok(())
+                }));
+                let _ = w.TrySuspend(&h);
             }
-            self.memory(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
         }
     }
     /// Discard script memory left over from loading the page. The web engine puts this off for quite a while; on
